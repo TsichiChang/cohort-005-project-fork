@@ -39,13 +39,79 @@ function openDatabase(filename: string) {
   }
 }
 
-let instance: ReturnType<typeof drizzle<typeof schema>> | undefined;
+type AppDb = ReturnType<typeof drizzle<typeof schema>>;
+
+let instance: AppDb | undefined;
 
 function getDb() {
   if (!instance) {
     instance = drizzle(getSqlite(), { schema });
   }
   return instance;
+}
+
+function closeCurrentDatabase() {
+  const sqlite = connection;
+  connection = undefined;
+  instance = undefined;
+
+  if (sqlite?.open) {
+    sqlite.close();
+  }
+}
+
+async function getDefaultMigrationsFolder() {
+  const [{ fileURLToPath }, path] = await Promise.all([
+    import("url"),
+    import("path"),
+  ]);
+  return path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../drizzle"
+  );
+}
+
+export type TestDatabaseBinding = {
+  db: AppDb;
+  sqlite: Database.Database;
+  close: () => void;
+};
+
+/**
+ * Test-only seam: bind the shared `db` proxy to a fresh in-memory SQLite
+ * database migrated with the same Drizzle migrations as the app database.
+ */
+export async function bindDbToInMemoryForTests(
+  migrationsFolder?: string
+): Promise<TestDatabaseBinding> {
+  closeCurrentDatabase();
+
+  const sqlite = openDatabase(":memory:");
+  sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("foreign_keys = ON");
+
+  const nextInstance = drizzle(sqlite, { schema });
+  connection = sqlite;
+  instance = nextInstance;
+
+  try {
+    const [{ migrate }, resolvedMigrationsFolder] = await Promise.all([
+      import("drizzle-orm/better-sqlite3/migrator"),
+      migrationsFolder
+        ? Promise.resolve(migrationsFolder)
+        : getDefaultMigrationsFolder(),
+    ]);
+    migrate(nextInstance, { migrationsFolder: resolvedMigrationsFolder });
+  } catch (error) {
+    closeCurrentDatabase();
+    throw error;
+  }
+
+  return { db, sqlite, close: resetDbForTests };
+}
+
+export function resetDbForTests() {
+  closeCurrentDatabase();
 }
 
 export const db = /* @__PURE__ */ new Proxy({} as ReturnType<typeof getDb>, {
