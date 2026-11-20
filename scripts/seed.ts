@@ -12,6 +12,7 @@ import {
   LessonProgressStatus,
   QuestionType,
   TeamMemberRole,
+  RefundStatus,
 } from "../app/db/schema";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2276,7 +2277,110 @@ This course is still in draft while the cluster examples are rewritten against t
     })
     .run();
 
-  console.log(`Created ${countRows(schema.purchases)} individual purchases.`);
+  // Realistic Refund Request fixtures for Settings history and Admin review.
+  // Liam's eligible course 1 Purchase below intentionally remains refund-free.
+  const [pendingRefundPurchase] = db
+    .insert(schema.purchases)
+    .values({
+      userId: studentByEmail("emma.wilson@student.dev").id,
+      courseId: course3.id,
+      amountPaid: course3.price,
+      country: "US",
+      createdAt: daysAgo(6),
+    })
+    .returning()
+    .all();
+
+  db.insert(schema.enrollments)
+    .values({
+      userId: pendingRefundPurchase.userId,
+      courseId: pendingRefundPurchase.courseId,
+      enrolledAt: daysAgo(6),
+    })
+    .returning()
+    .all();
+
+  const [approvedRefundPurchase] = db
+    .insert(schema.purchases)
+    .values({
+      userId: studentByEmail("james.park@student.dev").id,
+      courseId: course3.id,
+      amountPaid: course3.price,
+      country: "US",
+      createdAt: daysAgo(12),
+    })
+    .returning()
+    .all();
+  const approvedRefundResolvedAt = daysAgo(8);
+
+  db.insert(schema.enrollments)
+    .values({
+      userId: approvedRefundPurchase.userId,
+      courseId: approvedRefundPurchase.courseId,
+      enrolledAt: daysAgo(12),
+      revokedAt: approvedRefundResolvedAt,
+    })
+    .returning()
+    .all();
+
+  const [declinedRefundPurchase] = db
+    .insert(schema.purchases)
+    .values({
+      userId: studentByEmail("olivia.martinez@student.dev").id,
+      courseId: course3.id,
+      amountPaid: course3.price,
+      country: "US",
+      createdAt: daysAgo(10),
+    })
+    .returning()
+    .all();
+
+  db.insert(schema.enrollments)
+    .values({
+      userId: declinedRefundPurchase.userId,
+      courseId: declinedRefundPurchase.courseId,
+      enrolledAt: daysAgo(10),
+    })
+    .returning()
+    .all();
+
+  db.insert(schema.refunds)
+    .values([
+      {
+        purchaseId: pendingRefundPurchase.id,
+        status: RefundStatus.Requested,
+        reason:
+          "I bought this while evaluating design system options and need an Admin review before continuing.",
+        requestedAt: daysAgo(2),
+      },
+      {
+        purchaseId: approvedRefundPurchase.id,
+        status: RefundStatus.Approved,
+        reason:
+          "Our team chose a different design stack and I have not used the course materials.",
+        amountRefunded: approvedRefundPurchase.amountPaid,
+        requestedAt: daysAgo(10),
+        resolvedAt: approvedRefundResolvedAt,
+        resolvedByUserId: admin.id,
+      },
+      {
+        purchaseId: declinedRefundPurchase.id,
+        status: RefundStatus.Declined,
+        reason:
+          "The course was helpful, but I expected more downloadable templates.",
+        requestedAt: daysAgo(7),
+        resolvedAt: daysAgo(6),
+        resolvedByUserId: admin.id,
+        declineReason:
+          "Refund window and usage were reviewed; the course materials had already been substantially accessed.",
+      },
+    ])
+    .returning()
+    .all();
+
+  console.log(
+    `Created ${countRows(schema.purchases)} individual purchases and ${countRows(schema.refunds)} Refund Requests.`
+  );
 
   // ─── Teams, Team Members, and Coupons ───
   // Bossy McBossface bought 5 team seats for course 2; Olivia and Liam redeemed coupons
@@ -2823,6 +2927,9 @@ This course is still in draft while the cluster examples are rewritten against t
   );
   console.log(
     `  Purchases: ${countRows(schema.purchases)} (${countRows(schema.purchases, gte(schema.purchases.createdAt, sevenDaysAgo))} in the last 7 days), spanning ${historyDays} days`
+  );
+  console.log(
+    `  Refund Requests: ${countRows(schema.refunds)} (${countRows(schema.refunds, eq(schema.refunds.status, RefundStatus.Requested))} pending, ${countRows(schema.refunds, eq(schema.refunds.status, RefundStatus.Approved))} approved, ${countRows(schema.refunds, eq(schema.refunds.status, RefundStatus.Declined))} declined)`
   );
   console.log(
     `  Teams: ${countRows(schema.teams)}, coupons: ${countRows(schema.coupons)} (${countRows(schema.coupons, isNotNull(schema.coupons.redeemedByUserId))} redeemed)`
