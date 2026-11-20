@@ -18,6 +18,9 @@ import {
   teamMembers,
   TeamMemberRole,
   LessonProgressStatus,
+  refunds,
+  RefundStatus,
+  UserRole,
 } from "~/db/schema";
 
 function getAllUsers() {
@@ -47,6 +50,16 @@ function getTeamForAdmin(userId: number) {
 
 function isTeamAdmin(userId: number) {
   return !!getTeamForAdmin(userId);
+}
+
+function getPendingRefundRequestCount() {
+  const result = db
+    .select({ count: sql<number>`count(*)` })
+    .from(refunds)
+    .where(eq(refunds.status, RefundStatus.Requested))
+    .get();
+
+  return result?.count ?? 0;
 }
 
 function getCourseLessonIds(courseId: number): number[] {
@@ -211,6 +224,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       })
     : [];
 
+  const pendingRefundCount =
+    currentUser?.role === UserRole.Admin ? getPendingRefundRequestCount() : 0;
+
   return {
     users: users.map((u) => ({ id: u.id, name: u.name, role: u.role })),
     currentUser: currentUser
@@ -226,6 +242,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     countryTierInfo,
     countries: COUNTRIES,
     isTeamAdmin: currentUserId ? isTeamAdmin(currentUserId) : false,
+    pendingRefundCount,
   };
 }
 
@@ -238,6 +255,7 @@ export default function AppLayout({ loaderData }: Route.ComponentProps) {
     countryTierInfo,
     countries,
     isTeamAdmin: userIsTeamAdmin,
+    pendingRefundCount,
   } = loaderData;
 
   return (
@@ -246,6 +264,7 @@ export default function AppLayout({ loaderData }: Route.ComponentProps) {
         currentUser={currentUser}
         recentCourses={recentCourses}
         isTeamAdmin={userIsTeamAdmin}
+        pendingRefundCount={pendingRefundCount}
       />
       <main className="flex-1 overflow-y-auto">
         <Outlet />
