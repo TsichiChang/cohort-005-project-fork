@@ -51,6 +51,7 @@ import {
 import { cn, formatDuration } from "~/lib/utils";
 import { renderMarkdown } from "~/lib/markdown.server";
 import { YouTubePlayer } from "~/components/youtube-player";
+import { RefundPendingNotice } from "~/components/refund-pending-notice";
 import { data, isRouteErrorResponse } from "react-router";
 import { z } from "zod";
 import { COUNTRIES } from "~/lib/ppp";
@@ -724,46 +725,50 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   const access = await getAccess(request, course.id);
   const currentUserId = access.userId;
   const enrolled = access.enrolled;
+  // PPP and Refund Request access guards are resolved by getAccess, which treats
+  // a blocked or paused learner as having no access to the course's content.
+  const {
+    pppBlocked,
+    pppBlockedCountry,
+    pppPurchaseCountry,
+    refundPending,
+    canViewContent,
+  } = access;
   let lessonStatus: string | null = null;
   let lastWatchPosition = 0;
   let watchProgress = 0;
   let lessonProgressMap: Record<number, string> = {};
 
-  if (currentUserId) {
-    if (enrolled) {
-      // Mark lesson as in-progress when viewed
+  if (currentUserId && enrolled) {
+    if (canViewContent) {
+      // Mark lesson as in-progress when viewed only when content can be read.
       markLessonInProgress(currentUserId, lessonId);
-      const progress = getLessonProgress(currentUserId, lessonId);
-      lessonStatus = progress?.status ?? null;
+    }
+    const progress = getLessonProgress(currentUserId, lessonId);
+    lessonStatus = progress?.status ?? null;
 
-      // Get progress for all lessons in course (for curriculum sidebar)
-      const progressRecords = getLessonProgressForCourse(
-        currentUserId,
-        course.id
-      );
-      for (const record of progressRecords) {
-        lessonProgressMap[record.lessonId] = record.status;
-      }
+    // Get progress for all lessons in course (for curriculum sidebar)
+    const progressRecords = getLessonProgressForCourse(
+      currentUserId,
+      course.id
+    );
+    for (const record of progressRecords) {
+      lessonProgressMap[record.lessonId] = record.status;
+    }
 
-      // Get video watch state for resume and progress display
-      if (lesson.videoUrl) {
-        lastWatchPosition = getLastWatchPosition(currentUserId, lessonId);
-        const videoDurationSeconds = (lesson.durationMinutes ?? 0) * 60;
-        if (videoDurationSeconds > 0) {
-          watchProgress = calculateWatchProgress(
-            currentUserId,
-            lessonId,
-            videoDurationSeconds
-          );
-        }
+    // Get video watch state for resume and progress display
+    if (canViewContent && lesson.videoUrl) {
+      lastWatchPosition = getLastWatchPosition(currentUserId, lessonId);
+      const videoDurationSeconds = (lesson.durationMinutes ?? 0) * 60;
+      if (videoDurationSeconds > 0) {
+        watchProgress = calculateWatchProgress(
+          currentUserId,
+          lessonId,
+          videoDurationSeconds
+        );
       }
     }
   }
-
-  // PPP Access Guard — resolved by getAccess, which treats a blocked user as
-  // having no access to the course's content at all.
-  const { pppBlocked, pppBlockedCountry, pppPurchaseCountry, canViewContent } =
-    access;
 
   // Comments are confidential to the course: only people who can read the
   // lesson can read the discussion on it.
@@ -772,10 +777,11 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     ? await renderThread(getLessonThread(lessonId))
     : [];
 
-  // Render lesson content from Markdown to HTML server-side
-  const contentHtml = lesson.content
-    ? await renderMarkdown(lesson.content)
-    : null;
+  // Render lesson content from Markdown to HTML server-side only when readable.
+  const contentHtml =
+    canViewContent && lesson.content
+      ? await renderMarkdown(lesson.content)
+      : null;
 
   // Build prev/next navigation
   const allLessons = flattenCourseLessons(courseWithDetails);
@@ -863,6 +869,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     pppBlockedCountry,
     pppPurchaseCountry,
     comments,
+    refundPending,
     canViewContent,
     canModerate: access.isStaff,
     instructorName: instructor?.name ?? "your instructor",
@@ -945,11 +952,13 @@ export async function action({ params, request }: Route.ActionArgs) {
   }
 
   if (intent === "mark-complete") {
+    await requireContentAccess(request, course.id);
     markLessonComplete(currentUserId, lessonId);
     return { success: true };
   }
 
   if (intent === "submit-quiz") {
+    await requireContentAccess(request, course.id);
     const quizId = Number(formData.get("quizId"));
     if (isNaN(quizId)) {
       throw data("Invalid quiz ID", { status: 400 });
@@ -1027,6 +1036,7 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
     pppBlockedCountry,
     pppPurchaseCountry,
     comments,
+    refundPending,
     canViewContent,
     canModerate,
     instructorName,
@@ -1152,8 +1162,10 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
             )}
           </div>
 
+          {refundPending && <RefundPendingNotice className="mb-6" />}
+
           {/* YouTube Video */}
-          {lesson.videoUrl && (
+          {canViewContent && lesson.videoUrl && (
             <YouTubePlayer
               videoUrl={lesson.videoUrl}
               lessonId={lesson.id}
@@ -1161,21 +1173,21 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
               startPosition={lastWatchPosition}
               durationMinutes={lesson.durationMinutes}
               watchProgress={watchProgress}
-              trackingEnabled={enrolled && !!currentUserId}
+              trackingEnabled={canViewContent && !!currentUserId}
               autoplay={autoplay}
               onToggleAutoplay={toggleAutoplay}
             />
           )}
 
           {/* Lesson Content */}
-          {contentHtml && (
+          {canViewContent && contentHtml && (
             <div
               className="prose prose-neutral dark:prose-invert mb-8 max-w-none"
               dangerouslySetInnerHTML={{ __html: contentHtml }}
             />
           )}
 
-          {!contentHtml && !lesson.videoUrl && (
+          {canViewContent && !contentHtml && !lesson.videoUrl && (
             <Card className="mb-8">
               <CardContent className="py-12 text-center text-muted-foreground">
                 No content has been added to this lesson yet.
@@ -1184,7 +1196,7 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
           )}
 
           {/* Quiz Section */}
-          {quiz && enrolled && currentUserId && (
+          {quiz && canViewContent && currentUserId && (
             <QuizSection
               quiz={quiz}
               bestAttempt={bestAttempt}
@@ -1195,7 +1207,7 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
           )}
 
           {/* Mark Complete / Up Next */}
-          {enrolled && currentUserId && (
+          {canViewContent && currentUserId && (
             <div className="mb-8">
               {isCompleted ? (
                 <div className="flex items-center gap-3">

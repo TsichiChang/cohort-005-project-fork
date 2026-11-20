@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 import type { Route } from "./+types/courses.$slug.$moduleId";
-import { getCurrentUserId } from "~/lib/session";
+import { getAccess } from "~/lib/access.server";
 import { db } from "~/db";
 import {
   categories,
@@ -30,6 +30,7 @@ import {
 import { data, isRouteErrorResponse } from "react-router";
 import { formatDuration } from "~/lib/utils";
 import { z } from "zod";
+import { RefundPendingNotice } from "~/components/refund-pending-notice";
 
 const paramsSchema = z.object({
   slug: z.string().min(1),
@@ -190,13 +191,14 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data("Module not found in this course", { status: 404 });
   }
 
-  const currentUserId = await getCurrentUserId(request);
+  const access = await getAccess(request, course.id);
+  const currentUserId = access.userId;
 
   let enrolled = false;
   let lessonProgressMap: Record<number, string> = {};
 
   if (currentUserId) {
-    enrolled = isUserEnrolled(currentUserId, course.id);
+    enrolled = access.enrolled;
 
     if (enrolled) {
       const progressRecords = getLessonProgressForCourse(
@@ -238,6 +240,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     completedLessons,
     totalLessons,
     totalDuration,
+    refundPending: access.refundPending,
+    canViewContent: access.canViewContent,
   };
 }
 
@@ -279,6 +283,8 @@ export default function ModuleDetail({ loaderData }: Route.ComponentProps) {
     completedLessons,
     totalLessons,
     totalDuration,
+    refundPending,
+    canViewContent,
   } = loaderData;
 
   return (
@@ -350,6 +356,8 @@ export default function ModuleDetail({ loaderData }: Route.ComponentProps) {
         </CardContent>
       </Card>
 
+      {refundPending && <RefundPendingNotice className="mb-6" />}
+
       {/* Lesson list */}
       <h2 className="mb-4 text-xl font-semibold">Lessons</h2>
       {mod.lessons.length === 0 ? (
@@ -399,7 +407,7 @@ export default function ModuleDetail({ loaderData }: Route.ComponentProps) {
               </div>
             );
 
-            if (enrolled) {
+            if (canViewContent) {
               return (
                 <Link
                   key={lesson.id}

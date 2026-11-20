@@ -41,6 +41,36 @@ function isUserEnrolled(userId: number, courseId: number) {
   return !!findEnrollment(userId, courseId);
 }
 
+function findLatestPurchase(userId: number, courseId: number) {
+  return db
+    .select()
+    .from(purchases)
+    .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
+    .orderBy(desc(purchases.createdAt), desc(purchases.id))
+    .get();
+}
+
+function hasPendingRefundRequestForLatestPurchase(
+  userId: number,
+  courseId: number
+) {
+  const latestPurchase = findLatestPurchase(userId, courseId);
+  if (!latestPurchase) return false;
+
+  const pendingRefund = db
+    .select({ id: refunds.id })
+    .from(refunds)
+    .where(
+      and(
+        eq(refunds.purchaseId, latestPurchase.id),
+        eq(refunds.status, RefundStatus.Requested)
+      )
+    )
+    .get();
+
+  return pendingRefund !== undefined;
+}
+
 function findLatestNonRefundedPersonalPurchase(
   userId: number,
   courseId: number
@@ -96,8 +126,14 @@ export type Access = {
   pppBlockedCountry: string | null;
   pppPurchaseCountry: string | null;
   /**
-   * May they read the course's content (lesson bodies, comments)?
-   * Staff always can. Students need an enrollment that isn't PPP-blocked.
+   * Active Enrollment access is paused while its latest Purchase has an open
+   * Refund Request.
+   */
+  refundPending: boolean;
+  /**
+   * May they read the course's content (lesson bodies, comments)? Staff always
+   * can. Students need an enrollment that isn't PPP-blocked or paused by a
+   * pending Refund Request.
    */
   canViewContent: boolean;
 };
@@ -112,6 +148,7 @@ const SIGNED_OUT: Access = {
   pppBlocked: false,
   pppBlockedCountry: null,
   pppPurchaseCountry: null,
+  refundPending: false,
   canViewContent: false,
 };
 
@@ -130,6 +167,9 @@ export async function getAccess(
   const isOwningInstructor = course?.instructorId === userId;
   const isStaff = isAdmin || isOwningInstructor;
   const enrolled = isUserEnrolled(userId, courseId);
+  const refundPending = enrolled
+    ? hasPendingRefundRequestForLatestPurchase(userId, courseId)
+    : false;
 
   // PPP only restricts students who bought at a discount — staff are exempt.
   let ppp = {
@@ -159,7 +199,8 @@ export async function getAccess(
     pppBlocked: ppp.blocked,
     pppBlockedCountry: ppp.blockedCountry,
     pppPurchaseCountry: ppp.purchaseCountry,
-    canViewContent: isStaff || (enrolled && !ppp.blocked),
+    refundPending: isStaff ? false : refundPending,
+    canViewContent: isStaff || (enrolled && !ppp.blocked && !refundPending),
   };
 }
 
@@ -189,7 +230,12 @@ export async function requireContentAccess(
   }
 
   if (!access.canViewContent) {
-    throw data("You must be enrolled in this course.", { status: 403 });
+    throw data(
+      access.refundPending
+        ? "Refund Pending — access paused while your Refund Request is under review."
+        : "You must be enrolled in this course.",
+      { status: 403 }
+    );
   }
 
   return access;

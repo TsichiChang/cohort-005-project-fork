@@ -49,6 +49,8 @@ import { parseFormData } from "~/lib/validation";
 import { MAX_RATING, MIN_RATING } from "~/lib/ratings";
 import { StarRating, StarRatingInput } from "~/components/star-rating";
 import { getPersonalRefundEligibility } from "~/lib/refund-eligibility.server";
+import { getAccess } from "~/lib/access.server";
+import { RefundPendingNotice } from "~/components/refund-pending-notice";
 
 function getCourseBySlug(slug: string) {
   return db.select().from(courses).where(eq(courses.slug, slug)).get();
@@ -413,7 +415,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
 
   const lessonCount = getLessonCountForCourse(course.id);
-  const currentUserId = await getCurrentUserId(request);
+  const access = await getAccess(request, course.id);
+  const currentUserId = access.userId;
 
   let enrolled = false;
   let progress = 0;
@@ -422,10 +425,12 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   let refundOffer: { amount: number; lastDayInWindow: string } | null = null;
 
   if (currentUserId) {
-    enrolled = isUserEnrolled(currentUserId, course.id);
+    enrolled = access.enrolled;
 
     if (enrolled) {
-      refundOffer = getRefundOffer(currentUserId, course.id);
+      refundOffer = access.refundPending
+        ? null
+        : getRefundOffer(currentUserId, course.id);
 
       progress = calculateProgress(currentUserId, course.id, false);
 
@@ -470,6 +475,9 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     ratingSummary,
     userRating,
     refundOffer,
+    refundPending: access.refundPending,
+    canViewContent: access.canViewContent,
+    isStaff: access.isStaff,
   };
 }
 
@@ -571,6 +579,9 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
     ratingSummary,
     userRating,
     refundOffer,
+    refundPending,
+    canViewContent,
+    isStaff,
   } = loaderData;
   const isInstructor = currentUserId === course.instructorId;
   const [searchParams, setSearchParams] = useSearchParams();
@@ -729,7 +740,7 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
           />
 
           {/* Bottom CTA */}
-          {!enrolled && !isInstructor && (
+          {!enrolled && !isStaff && (
             <div className="mt-8 rounded-lg border bg-muted/50 p-6">
               <h3 className="mb-2 text-lg font-semibold">
                 Ready to get started?
@@ -741,11 +752,13 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
             </div>
           )}
 
-          <div className="mt-8">
+          <div className="mt-8 space-y-4">
+            {refundPending && <RefundPendingNotice />}
             <CourseContent
               course={course}
               enrolled={enrolled}
               isInstructor={isInstructor}
+              canViewContent={canViewContent}
               lessonProgressMap={lessonProgressMap}
             />
           </div>
@@ -758,9 +771,13 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
               <h2 className="text-lg font-semibold">
                 {isInstructor
                   ? "Your Course"
-                  : enrolled
-                    ? "Your Progress"
-                    : "Get Started"}
+                  : isStaff
+                    ? "Staff Access"
+                    : enrolled
+                      ? refundPending
+                        ? "Refund Pending"
+                        : "Your Progress"
+                      : "Get Started"}
               </h2>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -771,8 +788,30 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
                     Manage Course
                   </Button>
                 </Link>
+              ) : isStaff ? (
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    Staff can view this course's content regardless of learner
+                    Enrollment or Refund Request status.
+                  </p>
+                  {course.modules.length > 0 &&
+                    (() => {
+                      const targetLessonId = course.modules[0].lessons[0]?.id;
+                      return targetLessonId ? (
+                        <Link
+                          to={`/courses/${course.slug}/lessons/${targetLessonId}`}
+                        >
+                          <Button className="w-full">
+                            <PlayCircle className="mr-2 size-4" />
+                            View Course Content
+                          </Button>
+                        </Link>
+                      ) : null;
+                    })()}
+                </>
               ) : enrolled ? (
                 <>
+                  {refundPending && <RefundPendingNotice />}
                   <div className="mb-2 flex items-center justify-between text-sm">
                     <span>{progress}% complete</span>
                   </div>
@@ -782,7 +821,8 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
                       style={{ width: `${progress}%` }}
                     />
                   </div>
-                  {course.modules.length > 0 &&
+                  {!refundPending &&
+                    course.modules.length > 0 &&
                     (() => {
                       const targetLessonId =
                         nextLessonId ?? course.modules[0].lessons[0]?.id;
@@ -799,14 +839,16 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
                         </Link>
                       ) : null;
                     })()}
-                  <Link to={teamPurchaseLink}>
-                    <Button variant="outline" className="w-full">
-                      <Users className="mr-2 size-4" />
-                      Buy More Seats
-                    </Button>
-                  </Link>
-                  <RateCourse userRating={userRating} />
-                  {refundOffer && (
+                  {!refundPending && (
+                    <Link to={teamPurchaseLink}>
+                      <Button variant="outline" className="w-full">
+                        <Users className="mr-2 size-4" />
+                        Buy More Seats
+                      </Button>
+                    </Link>
+                  )}
+                  {!refundPending && <RateCourse userRating={userRating} />}
+                  {!refundPending && refundOffer && (
                     <RequestRefund
                       slug={course.slug}
                       amount={refundOffer.amount}
@@ -954,6 +996,7 @@ function CourseContent({
   course,
   enrolled,
   isInstructor,
+  canViewContent,
   lessonProgressMap,
 }: {
   course: {
@@ -971,6 +1014,7 @@ function CourseContent({
   };
   enrolled: boolean;
   isInstructor: boolean;
+  canViewContent: boolean;
   lessonProgressMap: Record<number, string>;
 }) {
   return (
@@ -1033,7 +1077,7 @@ function CourseContent({
 
                     return (
                       <li key={lesson.id}>
-                        {enrolled ? (
+                        {canViewContent ? (
                           <Link
                             to={`/courses/${course.slug}/lessons/${lesson.id}`}
                             className="flex items-center gap-3 rounded-md px-3 py-2 text-sm hover:bg-muted"
