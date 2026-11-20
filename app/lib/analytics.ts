@@ -101,3 +101,35 @@ export function splitRevenue(grossCents: number) {
   const feeCents = Math.round(grossCents * PLATFORM_FEE_RATE);
   return { grossCents, feeCents, netCents: grossCents - feeCents };
 }
+
+/**
+ * Splits the revenue kept after approved Refunds in the reporting period.
+ *
+ * Refunds are attributed by their resolution date, so a short window can have
+ * more refunded than newly sold. In that case the platform fee and net are
+ * negative too, and still reconcile exactly to the post-refund gross amount.
+ */
+export function splitPostRefundRevenue(
+  salesGrossCents: number,
+  refundedCents: number
+) {
+  return splitRevenue(salesGrossCents - refundedCents);
+}
+
+/**
+ * Approved Refund count divided by new Purchase count for the same period.
+ *
+ * A period with zero new Purchases has no meaningful denominator. Cross-period
+ * Refunds are allowed to produce values above 100% because the Refund belongs
+ * to the resolution period, not to the original Purchase period.
+ */
+export function formatRefundRate({
+  refundCount,
+  purchaseCount,
+}: {
+  refundCount: number;
+  purchaseCount: number;
+}): string {
+  if (purchaseCount === 0) return "—";
+  return `${Math.round((refundCount / purchaseCount) * 100)}%`;
+}
