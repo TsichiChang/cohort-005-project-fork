@@ -19,6 +19,9 @@ import {
   action as purchaseAction,
   loader as purchaseLoader,
 } from "./courses.$slug.purchase";
+import { loader as dashboardLoader } from "./dashboard";
+import { loader as lessonLoader } from "./courses.$slug.lessons.$lessonId";
+import { action as requestRefundAction } from "./courses.$slug.refund";
 import { action as refundsAction, loader as refundsLoader } from "./admin.refunds";
 
 const h = setupRouteTestHarness();
@@ -349,6 +352,147 @@ describe("Admin Refund Requests route", () => {
     consoleSpy.mockRestore();
   });
 
+  it.each([
+    { label: "blank", declineReason: "     " },
+    { label: "under-10", declineReason: "Too short" },
+    { label: "over-1000", declineReason: "A".repeat(1001) },
+  ])(
+    "rejects $label decline reasons without changing the Refund Request",
+    async ({ declineReason }) => {
+      const { admin, refund } = createReviewFixture();
+      const before = h.db.select().from(refunds).where(eq(refunds.id, refund.id)).get();
+      const request = await h.buildAuthenticatedRequest(admin, {
+        url: "http://localhost/admin/refunds",
+        method: "POST",
+        formData: { intent: "decline", refundId: refund.id, declineReason },
+      });
+
+      const result = await refundsAction({ params: {}, request } as Parameters<
+        typeof refundsAction
+      >[0]);
+
+      expect(statusOf(result)).toBe(400);
+      expect(result).toMatchObject({ data: { errors: { declineReason: expect.any(String) } } });
+      const after = h.db.select().from(refunds).where(eq(refunds.id, refund.id)).get();
+      expect(after).toEqual(before);
+    }
+  );
+
+  it("declines atomically, keeps amountRefunded null, restores access, and logs the exact reason", async () => {
+    const { admin, learner, course, firstLesson, refund } = createReviewFixture();
+    const declineReason =
+      "Course materials or repositories already accessed; refund policy no longer applies.";
+    const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      const request = await h.buildAuthenticatedRequest(admin, {
+        url: "http://localhost/admin/refunds",
+        method: "POST",
+        formData: {
+          intent: "decline",
+          refundId: refund.id,
+          declineReason: `  ${declineReason}  `,
+        },
+      });
+      await refundsAction({ params: {}, request } as Parameters<
+        typeof refundsAction
+      >[0]);
+
+      const updatedRefund = h.db
+        .select()
+        .from(refunds)
+        .where(eq(refunds.id, refund.id))
+        .get();
+      expect(updatedRefund?.status).toBe(RefundStatus.Declined);
+      expect(updatedRefund?.declineReason).toBe(declineReason);
+      expect(updatedRefund?.amountRefunded).toBeNull();
+      expect(updatedRefund?.resolvedByUserId).toBe(admin.id);
+      expect(updatedRefund?.resolvedAt).not.toBeNull();
+
+      const activeEnrollment = h.db
+        .select()
+        .from(enrollments)
+        .where(
+          and(
+            eq(enrollments.userId, learner.id),
+            eq(enrollments.courseId, course.id),
+            isNull(enrollments.revokedAt)
+          )
+        )
+        .get();
+      expect(activeEnrollment).toBeDefined();
+
+      const lessonRequest = await h.buildAuthenticatedRequest(learner, {
+        url: `http://localhost/courses/${course.slug}/lessons/${firstLesson.id}`,
+      });
+      const lessonPayload = await lessonLoader({
+        params: { slug: course.slug, lessonId: String(firstLesson.id) },
+        request: lessonRequest,
+      } as Parameters<typeof lessonLoader>[0]);
+      expect(lessonPayload.enrolled).toBe(true);
+      expect(lessonPayload.canViewContent).toBe(true);
+
+      const dashboardRequest = await h.buildAuthenticatedRequest(learner, {
+        url: "http://localhost/dashboard",
+      });
+      const dashboardPayload = await dashboardLoader({
+        params: {},
+        request: dashboardRequest,
+      } as Parameters<typeof dashboardLoader>[0]);
+      expect(dashboardPayload.inProgressCourses.map((entry) => entry.courseId)).toContain(
+        course.id
+      );
+      expect(JSON.stringify(dashboardPayload)).not.toContain("Refund Pending");
+
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `[email] to=${learner.email} subject=Refund declined — Refundable Course`
+        )
+      );
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining(declineReason));
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("keeps a declined Purchase ineligible for another Refund Request", async () => {
+    const { admin, learner, course, refund } = createReviewFixture();
+    const declineRequest = await h.buildAuthenticatedRequest(admin, {
+      url: "http://localhost/admin/refunds",
+      method: "POST",
+      formData: {
+        intent: "decline",
+        refundId: refund.id,
+        declineReason: "Insufficient or invalid refund reason for this Purchase.",
+      },
+    });
+    await refundsAction({ params: {}, request: declineRequest } as Parameters<
+      typeof refundsAction
+    >[0]);
+
+    const learnerRequest = await h.buildAuthenticatedRequest(learner, {
+      url: `http://localhost/courses/${course.slug}/refund`,
+      method: "POST",
+      formData: { reason: "I would like to try requesting another Refund." },
+    });
+
+    await expectThrownStatus(
+      requestRefundAction({
+        params: { slug: course.slug },
+        request: learnerRequest,
+      } as Parameters<typeof requestRefundAction>[0]),
+      409
+    );
+
+    const refundRows = h.db
+      .select()
+      .from(refunds)
+      .where(eq(refunds.purchaseId, refund.purchaseId))
+      .all();
+    expect(refundRows).toHaveLength(1);
+    expect(refundRows[0]?.status).toBe(RefundStatus.Declined);
+  });
+
   it("lets the learner re-purchase after Admin approval", async () => {
     const { admin, learner, course, refund } = createReviewFixture();
     const approveRequest = await h.buildAuthenticatedRequest(admin, {
@@ -407,7 +551,7 @@ describe("Admin Refund Requests route", () => {
   });
 
   it.each([RefundStatus.Approved, RefundStatus.Declined])(
-    "returns 409 without modifying %s Refund Requests",
+    "returns 409 without modifying %s Refund Requests when approving",
     async (status) => {
       const { admin, learner, course, refund } = createReviewFixture({ status });
       const before = h.db.select().from(refunds).where(eq(refunds.id, refund.id)).get();
@@ -415,6 +559,39 @@ describe("Admin Refund Requests route", () => {
         url: "http://localhost/admin/refunds",
         method: "POST",
         formData: { intent: "approve", refundId: refund.id },
+      });
+
+      await expectThrownStatus(
+        refundsAction({ params: {}, request } as Parameters<typeof refundsAction>[0]),
+        409
+      );
+
+      const after = h.db.select().from(refunds).where(eq(refunds.id, refund.id)).get();
+      expect(after).toEqual(before);
+      const enrollment = h.db
+        .select()
+        .from(enrollments)
+        .where(
+          and(eq(enrollments.userId, learner.id), eq(enrollments.courseId, course.id))
+        )
+        .get();
+      expect(enrollment?.revokedAt).toBeNull();
+    }
+  );
+
+  it.each([RefundStatus.Approved, RefundStatus.Declined])(
+    "returns 409 without modifying %s Refund Requests when declining",
+    async (status) => {
+      const { admin, learner, course, refund } = createReviewFixture({ status });
+      const before = h.db.select().from(refunds).where(eq(refunds.id, refund.id)).get();
+      const request = await h.buildAuthenticatedRequest(admin, {
+        url: "http://localhost/admin/refunds",
+        method: "POST",
+        formData: {
+          intent: "decline",
+          refundId: refund.id,
+          declineReason: "This resolved Refund Request should not be changed.",
+        },
       });
 
       await expectThrownStatus(

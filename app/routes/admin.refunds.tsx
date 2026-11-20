@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Form, Link, data, isRouteErrorResponse } from "react-router";
 import { z } from "zod";
 import { alias } from "drizzle-orm/sqlite-core";
@@ -22,6 +23,7 @@ import { parseFormData } from "~/lib/validation";
 import { cn, daysSince, formatPrice } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Card, CardContent, CardHeader } from "~/components/ui/card";
+import { Textarea } from "~/components/ui/textarea";
 
 const statusQuerySchema = z.object({
   status: z
@@ -32,12 +34,30 @@ const statusQuerySchema = z.object({
 
 type StatusFilter = z.infer<typeof statusQuerySchema>["status"];
 
+const declineReasonSchema = z
+  .string()
+  .trim()
+  .min(10, "Enter a decline reason of at least 10 characters.")
+  .max(1000, "Please keep the decline reason under 1000 characters.");
+
 const reviewActionSchema = z.discriminatedUnion("intent", [
   z.object({
     intent: z.literal("approve"),
     refundId: z.coerce.number().int().positive("Choose a Refund Request."),
   }),
+  z.object({
+    intent: z.literal("decline"),
+    refundId: z.coerce.number().int().positive("Choose a Refund Request."),
+    declineReason: declineReasonSchema,
+  }),
 ]);
+
+const DECLINE_REASON_PRESETS = [
+  "Suspected abuse of refund policy",
+  "Insufficient or invalid refund reason",
+  "Course materials or repositories already accessed",
+  "Other",
+] as const;
 
 function parseStatusFilter(request: Request): StatusFilter {
   const raw = Object.fromEntries(new URL(request.url).searchParams);
@@ -237,6 +257,29 @@ function buildApprovalEmail(input: {
   };
 }
 
+function buildDeclineEmail(input: {
+  learnerName: string;
+  learnerEmail: string;
+  courseTitle: string;
+  declineReason: string;
+}) {
+  return {
+    to: input.learnerEmail,
+    subject: `Refund declined — ${input.courseTitle}`,
+    body: [
+      `Hi ${input.learnerName},`,
+      "",
+      `Your Refund Request for \"${input.courseTitle}\" has been declined.`,
+      "Your Enrollment access has been restored so you can continue learning.",
+      "",
+      "Reason:",
+      input.declineReason,
+      "",
+      "— The Cadence team",
+    ].join("\n"),
+  };
+}
+
 export function meta() {
   return [
     { title: "Refund Requests — Cadence" },
@@ -335,6 +378,63 @@ export async function action({ request }: Route.ActionArgs) {
     return { success: true };
   }
 
+  if (parsed.data.intent === "decline") {
+    const { declineReason, refundId } = parsed.data;
+    const email = db.transaction((tx) => {
+      const learner = alias(users, "learner");
+      const row = tx
+        .select({
+          refundId: refunds.id,
+          learnerName: learner.name,
+          learnerEmail: learner.email,
+          courseTitle: courses.title,
+        })
+        .from(refunds)
+        .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+        .innerJoin(courses, eq(purchases.courseId, courses.id))
+        .innerJoin(learner, eq(purchases.userId, learner.id))
+        .where(eq(refunds.id, refundId))
+        .get();
+
+      if (!row) {
+        throw data("Refund Request not found.", { status: 404 });
+      }
+
+      const resolvedAt = new Date().toISOString();
+      const updated = tx
+        .update(refunds)
+        .set({
+          status: RefundStatus.Declined,
+          amountRefunded: null,
+          declineReason,
+          resolvedAt,
+          resolvedByUserId: admin.userId,
+        })
+        .where(
+          and(
+            eq(refunds.id, row.refundId),
+            eq(refunds.status, RefundStatus.Requested)
+          )
+        )
+        .returning({ id: refunds.id })
+        .get();
+
+      if (!updated) {
+        throw data("Refund Request has already been resolved.", { status: 409 });
+      }
+
+      return buildDeclineEmail({
+        learnerName: row.learnerName,
+        learnerEmail: row.learnerEmail,
+        courseTitle: row.courseTitle,
+        declineReason,
+      });
+    });
+
+    console.log(`[email] to=${email.to} subject=${email.subject}\n${email.body}`);
+    return { success: true };
+  }
+
   throw data("Invalid action.", { status: 400 });
 }
 
@@ -409,6 +509,53 @@ function Snapshot({
         <div className="font-semibold">{snapshot.hoursWatched.toFixed(2)}</div>
       </div>
     </div>
+  );
+}
+
+function DeclineForm({ refundId }: { refundId: number }) {
+  const [declineReason, setDeclineReason] = useState("");
+
+  return (
+    <Form method="post" className="space-y-3 rounded-lg border bg-muted/20 p-3">
+      <input type="hidden" name="intent" value="decline" />
+      <input type="hidden" name="refundId" value={refundId} />
+      <div className="space-y-1">
+        <div className="text-xs uppercase tracking-wide text-muted-foreground">
+          Decline reason
+        </div>
+        <p className="text-sm text-muted-foreground">
+          Choose a preset or write a custom explanation. You can edit the text before submitting.
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {DECLINE_REASON_PRESETS.map((reason) => (
+          <Button
+            key={reason}
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setDeclineReason(reason)}
+          >
+            {reason}
+          </Button>
+        ))}
+      </div>
+      <Textarea
+        name="declineReason"
+        value={declineReason}
+        onChange={(event) => setDeclineReason(event.currentTarget.value)}
+        minLength={10}
+        maxLength={1000}
+        required
+        rows={4}
+        placeholder="Explain why this Refund Request is declined."
+      />
+      <div className="flex justify-end">
+        <Button type="submit" variant="destructive">
+          Decline
+        </Button>
+      </div>
+    </Form>
   );
 }
 
@@ -532,6 +679,10 @@ export default function AdminRefunds({ loaderData }: Route.ComponentProps) {
                 </div>
 
                 <Snapshot snapshot={request.snapshot} />
+
+                {request.status === RefundStatus.Requested && (
+                  <DeclineForm refundId={request.id} />
+                )}
 
                 {request.status !== RefundStatus.Requested && (
                   <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 text-sm sm:grid-cols-3">
