@@ -8,8 +8,11 @@ import {
   lessons,
   lessonProgress,
   LessonProgressStatus,
+  RefundStatus,
+  purchases,
+  refunds,
 } from "~/db/schema";
-import { eq, and, or, sql, isNull } from "drizzle-orm";
+import { eq, and, or, sql, isNull, desc } from "drizzle-orm";
 import { getCurrentUserId } from "~/lib/session";
 import {
   Card,
@@ -45,6 +48,33 @@ function getUserEnrolledCourses(userId: number) {
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
     .where(and(eq(enrollments.userId, userId), isNull(enrollments.revokedAt)))
     .all();
+}
+
+function hasPendingRefundRequestForLatestPurchase(
+  userId: number,
+  courseId: number
+) {
+  const latestPurchase = db
+    .select({ id: purchases.id })
+    .from(purchases)
+    .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
+    .orderBy(desc(purchases.createdAt), desc(purchases.id))
+    .get();
+
+  if (!latestPurchase) return false;
+
+  const pendingRefund = db
+    .select({ id: refunds.id })
+    .from(refunds)
+    .where(
+      and(
+        eq(refunds.purchaseId, latestPurchase.id),
+        eq(refunds.status, RefundStatus.Requested)
+      )
+    )
+    .get();
+
+  return pendingRefund !== undefined;
 }
 
 function getCourseLessonIds(courseId: number): number[] {
@@ -234,6 +264,10 @@ export async function loader({ request }: Route.LoaderArgs) {
       totalLessons,
       nextLessonId: nextLesson?.id ?? null,
       isCompleted,
+      refundPending: hasPendingRefundRequestForLatestPurchase(
+        currentUserId,
+        enrollment.courseId
+      ),
     };
   });
 
@@ -338,12 +372,19 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                       />
                     </Link>
                     <CardHeader>
-                      <Link
-                        to={`/courses/${course.courseSlug}`}
-                        className="text-lg font-semibold leading-tight hover:text-primary"
-                      >
-                        {course.courseTitle}
-                      </Link>
+                      <div className="flex items-start justify-between gap-3">
+                        <Link
+                          to={`/courses/${course.courseSlug}`}
+                          className="text-lg font-semibold leading-tight hover:text-primary"
+                        >
+                          {course.courseTitle}
+                        </Link>
+                        {course.refundPending && (
+                          <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                            Refund Pending
+                          </span>
+                        )}
+                      </div>
                       <p className="line-clamp-2 text-sm text-muted-foreground">
                         {course.courseDescription}
                       </p>
@@ -364,7 +405,13 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                       </div>
                     </CardContent>
                     <CardFooter>
-                      {course.nextLessonId ? (
+                      {course.refundPending ? (
+                        <Link to="/settings" className="w-full">
+                          <Button className="w-full" variant="outline">
+                            View Refund Status
+                          </Button>
+                        </Link>
+                      ) : course.nextLessonId ? (
                         <Link
                           to={`/courses/${course.courseSlug}/lessons/${course.nextLessonId}`}
                           className="w-full"
@@ -416,12 +463,19 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                       </div>
                     </Link>
                     <CardHeader>
-                      <Link
-                        to={`/courses/${course.courseSlug}`}
-                        className="text-lg font-semibold leading-tight hover:text-primary"
-                      >
-                        {course.courseTitle}
-                      </Link>
+                      <div className="flex items-start justify-between gap-3">
+                        <Link
+                          to={`/courses/${course.courseSlug}`}
+                          className="text-lg font-semibold leading-tight hover:text-primary"
+                        >
+                          {course.courseTitle}
+                        </Link>
+                        {course.refundPending && (
+                          <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                            Refund Pending
+                          </span>
+                        )}
+                      </div>
                       <p className="line-clamp-2 text-sm text-muted-foreground">
                         {course.courseDescription}
                       </p>
@@ -433,15 +487,23 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                       </div>
                     </CardContent>
                     <CardFooter>
-                      <Link
-                        to={`/courses/${course.courseSlug}`}
-                        className="w-full"
-                      >
-                        <Button className="w-full" variant="outline">
-                          <BookOpen className="mr-2 size-4" />
-                          Review Course
-                        </Button>
-                      </Link>
+                      {course.refundPending ? (
+                        <Link to="/settings" className="w-full">
+                          <Button className="w-full" variant="outline">
+                            View Refund Status
+                          </Button>
+                        </Link>
+                      ) : (
+                        <Link
+                          to={`/courses/${course.courseSlug}`}
+                          className="w-full"
+                        >
+                          <Button className="w-full" variant="outline">
+                            <BookOpen className="mr-2 size-4" />
+                            Review Course
+                          </Button>
+                        </Link>
+                      )}
                     </CardFooter>
                   </Card>
                 ))}
