@@ -8,7 +8,9 @@ import {
   formatMoney,
   rangeStart,
   parseAnalyticsRange,
+  splitPostRefundRevenue,
   splitRevenue,
+  formatRefundRate,
 } from "./analytics";
 
 describe("analytics config", () => {
@@ -75,6 +77,28 @@ describe("analytics config", () => {
         feeCents: 0,
         netCents: 0,
       });
+    });
+
+    it("splits post-refund revenue and allows a negative period", () => {
+      expect(splitPostRefundRevenue(5_000, 6_250)).toEqual({
+        grossCents: -1_250,
+        feeCents: -250,
+        netCents: -1_000,
+      });
+    });
+  });
+
+  describe("formatRefundRate", () => {
+    it("formats approved refunds divided by new purchases", () => {
+      expect(formatRefundRate({ refundCount: 1, purchaseCount: 4 })).toBe("25%");
+    });
+
+    it("uses an em dash when there are no new purchases", () => {
+      expect(formatRefundRate({ refundCount: 3, purchaseCount: 0 })).toBe("—");
+    });
+
+    it("allows cross-period refunds above 100%", () => {
+      expect(formatRefundRate({ refundCount: 3, purchaseCount: 2 })).toBe("150%");
     });
   });
 

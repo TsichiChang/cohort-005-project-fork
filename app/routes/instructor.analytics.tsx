@@ -6,10 +6,10 @@ import {
   and,
   count,
   countDistinct,
-  desc,
   eq,
   gte,
   inArray,
+  isNotNull,
   isNull,
   ne,
   notExists,
@@ -22,6 +22,7 @@ import { db } from "~/db";
 import {
   CourseStatus,
   LessonProgressStatus,
+  RefundStatus,
   UserRole,
   comments,
   courseRatings,
@@ -34,9 +35,15 @@ import {
   purchases,
   quizAttempts,
   quizzes,
+  refunds,
   users,
 } from "~/db/schema";
-import { splitRevenue, type AnalyticsRange } from "~/lib/analytics";
+import {
+  formatRefundRate,
+  splitPostRefundRevenue,
+  splitRevenue,
+  type AnalyticsRange,
+} from "~/lib/analytics";
 import { getDiscountForCountry } from "~/lib/ppp";
 import {
   ANALYTICS_RANGES,
@@ -82,7 +89,10 @@ import { AlertTriangle, Rocket } from "lucide-react";
 type AnalyticsTab = "overview" | "course";
 
 const chartConfig = {
-  grossCents: { label: "Gross revenue", color: "var(--chart-1)" },
+  grossCents: {
+    label: "Gross revenue after Refunds",
+    color: "var(--chart-1)",
+  },
   netCents: { label: "Net earnings", color: "var(--chart-2)" },
 } satisfies ChartConfig;
 
@@ -104,6 +114,12 @@ type RevenueSummary = {
   feeCents: number;
   netCents: number;
   purchaseCount: number;
+};
+
+type RefundSummary = {
+  refundedCents: number;
+  refundCount: number;
+  refundRate: string;
 };
 
 type RevenuePoint = {
@@ -181,6 +197,9 @@ type QuizPassRate = {
 type CountryRevenueRow = {
   country: string | null;
   purchaseCount: number;
+  salesGrossCents: number;
+  refundCount: number;
+  refundedCents: number;
   grossCents: number;
   netCents: number;
   sharePercent: number;
@@ -192,10 +211,25 @@ type CourseCountryRevenue = {
   grossCents: number;
   netCents: number;
   purchaseCount: number;
+  refundCount: number;
+  refundedCents: number;
   discountedGrossCents: number;
   discountedNetCents: number;
   discountedSharePercent: number;
   rows: CountryRevenueRow[];
+};
+
+type CourseRevenue = {
+  courseId: number;
+  title: string;
+  purchaseCount: number;
+  salesGrossCents: number;
+  refundCount: number;
+  refundedCents: number;
+  refundRate: string;
+  grossCents: number;
+  feeCents: number;
+  netCents: number;
 };
 
 function scopeOn(
@@ -219,6 +253,14 @@ function scopeOn(
 
 function purchaseScope(instructorId: number | null, range: AnalyticsRange) {
   return scopeOn(purchases.createdAt, instructorId, range);
+}
+
+function refundScope(instructorId: number | null, range: AnalyticsRange) {
+  return and(
+    eq(refunds.status, RefundStatus.Approved),
+    isNotNull(refunds.resolvedAt),
+    scopeOn(refunds.resolvedAt, instructorId, range)
+  );
 }
 
 function sinceRange(dateColumn: SQLiteColumn, range: AnalyticsRange) {
@@ -318,7 +360,7 @@ function getTopBuyers(
   instructorId: number | null,
   range: AnalyticsRange
 ): TopBuyer[] {
-  const buyers = db
+  const sales = db
     .select({
       userId: users.id,
       name: users.name,
@@ -331,9 +373,62 @@ function getTopBuyers(
     .innerJoin(users, eq(users.id, purchases.userId))
     .where(purchaseScope(instructorId, range))
     .groupBy(users.id)
-    .orderBy(desc(sum(purchases.amountPaid)))
-    .limit(TOP_BUYER_LIMIT)
     .all();
+
+  const refundRows = db
+    .select({
+      userId: users.id,
+      name: users.name,
+      email: users.email,
+      refunded: sum(refunds.amountRefunded),
+    })
+    .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .innerJoin(users, eq(users.id, purchases.userId))
+    .where(refundScope(instructorId, range))
+    .groupBy(users.id)
+    .all();
+
+  const byUser = new Map<
+    number,
+    {
+      userId: number;
+      name: string;
+      email: string;
+      spendCents: number;
+      purchaseCount: number;
+    }
+  >();
+
+  const ensureBuyer = (row: { userId: number; name: string; email: string }) => {
+    const existing = byUser.get(row.userId);
+    if (existing) return existing;
+    const next = {
+      userId: row.userId,
+      name: row.name,
+      email: row.email,
+      spendCents: 0,
+      purchaseCount: 0,
+    };
+    byUser.set(row.userId, next);
+    return next;
+  };
+
+  for (const row of sales) {
+    const buyer = ensureBuyer(row);
+    buyer.spendCents += Number(row.spend ?? 0);
+    buyer.purchaseCount += row.purchaseCount;
+  }
+
+  for (const row of refundRows) {
+    const buyer = ensureBuyer(row);
+    buyer.spendCents -= Number(row.refunded ?? 0);
+  }
+
+  const buyers = [...byUser.values()]
+    .sort((a, b) => b.spendCents - a.spendCents)
+    .slice(0, TOP_BUYER_LIMIT);
 
   if (buyers.length === 0) return [];
 
@@ -381,11 +476,7 @@ function getTopBuyers(
   );
 
   return buyers.map((buyer) => ({
-    userId: buyer.userId,
-    name: buyer.name,
-    email: buyer.email,
-    spendCents: Number(buyer.spend ?? 0),
-    purchaseCount: buyer.purchaseCount,
+    ...buyer,
     seatsBought: seatsByUser.get(buyer.userId)?.bought ?? 0,
     seatsUnredeemed: Number(seatsByUser.get(buyer.userId)?.unredeemed ?? 0),
     enrolled: enrolled.has(buyer.userId),
@@ -449,6 +540,9 @@ function getRevenueOverTime(
   const bucketExpr = sql<string>`substr(${purchases.createdAt}, 1, ${
     granularity === "day" ? 10 : 7
   })`;
+  const refundBucketExpr = sql<string>`substr(${refunds.resolvedAt}, 1, ${
+    granularity === "day" ? 10 : 7
+  })`;
 
   const rows = db
     .select({ bucket: bucketExpr, gross: sum(purchases.amountPaid) })
@@ -459,24 +553,41 @@ function getRevenueOverTime(
     .orderBy(bucketExpr)
     .all();
 
-  if (rows.length === 0 && range === "all") return { granularity, points: [] };
+  const refundRows = db
+    .select({ bucket: refundBucketExpr, refunded: sum(refunds.amountRefunded) })
+    .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .where(refundScope(instructorId, range))
+    .groupBy(refundBucketExpr)
+    .orderBy(refundBucketExpr)
+    .all();
 
-  const grossByBucket = new Map(
+  if (rows.length === 0 && refundRows.length === 0 && range === "all") {
+    return { granularity, points: [] };
+  }
+
+  const salesByBucket = new Map(
     rows.map((row) => [row.bucket, Number(row.gross ?? 0)])
+  );
+  const refundsByBucket = new Map(
+    refundRows.map((row) => [row.bucket, Number(row.refunded ?? 0)])
   );
 
   const now = new Date().toISOString();
+  const firstDataBucket = [...salesByBucket.keys(), ...refundsByBucket.keys()].sort()[0];
   // A fixed range always spans its whole window, even before the first sale;
   // all time can only start where the data does.
-  const start = rangeStart(range) ?? rows[0].bucket;
+  const start = rangeStart(range) ?? firstDataBucket ?? now;
 
   const points = bucketRange(
     bucketOf(start, granularity),
     bucketOf(now, granularity),
     granularity
   ).map((bucket) => {
-    const { grossCents, netCents } = splitRevenue(
-      grossByBucket.get(bucket) ?? 0
+    const { grossCents, netCents } = splitPostRefundRevenue(
+      salesByBucket.get(bucket) ?? 0,
+      refundsByBucket.get(bucket) ?? 0
     );
     return { bucket, grossCents, netCents };
   });
@@ -749,7 +860,7 @@ function getCourseRevenueByCountry(
   courseId: number,
   range: AnalyticsRange
 ): CourseCountryRevenue {
-  const rows = db
+  const salesRows = db
     .select({
       country: purchases.country,
       gross: sum(purchases.amountPaid),
@@ -763,17 +874,75 @@ function getCourseRevenueByCountry(
       )
     )
     .groupBy(purchases.country)
-    .all()
-    .map((row) => ({
-      country: row.country,
-      grossCents: Number(row.gross ?? 0),
-      purchaseCount: row.purchaseCount,
-    }))
-    .sort((a, b) => b.grossCents - a.grossCents);
+    .all();
+
+  const refundRows = db
+    .select({
+      country: purchases.country,
+      refunded: sum(refunds.amountRefunded),
+      refundCount: count(refunds.id),
+    })
+    .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .where(and(eq(purchases.courseId, courseId), refundScope(null, range)))
+    .groupBy(purchases.country)
+    .all();
+
+  const byCountry = new Map<
+    string,
+    {
+      country: string | null;
+      purchaseCount: number;
+      salesGrossCents: number;
+      refundCount: number;
+      refundedCents: number;
+    }
+  >();
+
+  const ensureCountry = (country: string | null) => {
+    const key = country ?? "__unknown__";
+    const existing = byCountry.get(key);
+    if (existing) return existing;
+    const next = {
+      country,
+      purchaseCount: 0,
+      salesGrossCents: 0,
+      refundCount: 0,
+      refundedCents: 0,
+    };
+    byCountry.set(key, next);
+    return next;
+  };
+
+  for (const row of salesRows) {
+    const country = ensureCountry(row.country);
+    country.salesGrossCents += Number(row.gross ?? 0);
+    country.purchaseCount += row.purchaseCount;
+  }
+
+  for (const row of refundRows) {
+    const country = ensureCountry(row.country);
+    country.refundedCents += Number(row.refunded ?? 0);
+    country.refundCount += row.refundCount;
+  }
+
+  const rows = [...byCountry.values()].map((row) => {
+    const revenue = splitPostRefundRevenue(
+      row.salesGrossCents,
+      row.refundedCents
+    );
+    return { ...row, ...revenue };
+  });
 
   const grossCents = rows.reduce((total, row) => total + row.grossCents, 0);
   const purchaseCount = rows.reduce(
     (total, row) => total + row.purchaseCount,
+    0
+  );
+  const refundCount = rows.reduce((total, row) => total + row.refundCount, 0);
+  const refundedCents = rows.reduce(
+    (total, row) => total + row.refundedCents,
     0
   );
 
@@ -782,27 +951,33 @@ function getCourseRevenueByCountry(
 
   let discountedGrossCents = 0;
 
-  const breakdown = rows.map((row) => {
-    const discountPercent =
-      row.country === null ? null : getDiscountForCountry(row.country) * 100;
+  const breakdown = rows
+    .map((row) => {
+      const discountPercent =
+        row.country === null ? null : getDiscountForCountry(row.country) * 100;
 
-    if (discountPercent !== null && discountPercent > 0) {
-      discountedGrossCents += row.grossCents;
-    }
+      if (discountPercent !== null && discountPercent > 0) {
+        discountedGrossCents += row.grossCents;
+      }
 
-    return {
-      ...row,
-      netCents: splitRevenue(row.grossCents).netCents,
-      sharePercent: share(row.grossCents),
-      averagePaidCents: Math.round(row.grossCents / row.purchaseCount),
-      discountPercent,
-    };
-  });
+      return {
+        ...row,
+        sharePercent: share(row.grossCents),
+        averagePaidCents:
+          row.purchaseCount === 0
+            ? 0
+            : Math.round(row.salesGrossCents / row.purchaseCount),
+        discountPercent,
+      };
+    })
+    .sort((a, b) => b.grossCents - a.grossCents);
 
   return {
     grossCents,
     netCents: splitRevenue(grossCents).netCents,
     purchaseCount,
+    refundCount,
+    refundedCents,
     discountedGrossCents,
     discountedNetCents: splitRevenue(discountedGrossCents).netCents,
     discountedSharePercent: share(discountedGrossCents),
@@ -902,6 +1077,8 @@ export async function loader({ request, url }: Route.LoaderArgs) {
   };
 
   // Gross revenue, the platform's fee and the instructor's net for the range.
+  // Approved Refunds are attributed by their resolution date, so a period can
+  // have negative post-refund revenue when old Purchases are refunded now.
   const summaryRow = db
     .select({
       gross: sum(purchases.amountPaid),
@@ -912,15 +1089,37 @@ export async function loader({ request, url }: Route.LoaderArgs) {
     .where(purchaseScope(instructorId, range))
     .get();
 
+  const refundRow = db
+    .select({
+      refunded: sum(refunds.amountRefunded),
+      refundCount: count(refunds.id),
+    })
+    .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .where(refundScope(instructorId, range))
+    .get();
+
+  const salesGrossCents = Number(summaryRow?.gross ?? 0);
+  const refundedCents = Number(refundRow?.refunded ?? 0);
+  const purchaseCount = summaryRow?.purchaseCount ?? 0;
+  const refundCount = refundRow?.refundCount ?? 0;
+
   // sum() returns null over an empty set, and a string when SQLite has rows.
   const summary: RevenueSummary = {
-    ...splitRevenue(Number(summaryRow?.gross ?? 0)),
-    purchaseCount: summaryRow?.purchaseCount ?? 0,
+    ...splitPostRefundRevenue(salesGrossCents, refundedCents),
+    purchaseCount,
+  };
+  const refundSummary: RefundSummary = {
+    refundedCents,
+    refundCount,
+    refundRate: formatRefundRate({ refundCount, purchaseCount }),
   };
 
-  // Revenue broken down by course, biggest earner first. Courses with no sales
-  // in the range are absent rather than listed at zero.
-  const courseRevenueRows = db
+  // Revenue broken down by course, biggest post-refund earner first. Courses
+  // with only Refunds in the range remain present so the table reconciles with
+  // the overview totals.
+  const courseSalesRows = db
     .select({
       courseId: courses.id,
       title: courses.title,
@@ -933,12 +1132,70 @@ export async function loader({ request, url }: Route.LoaderArgs) {
     .groupBy(courses.id)
     .all();
 
-  const courseRevenue = courseRevenueRows
-    .map((row) => ({
+  const courseRefundRows = db
+    .select({
+      courseId: courses.id,
+      title: courses.title,
+      refunded: sum(refunds.amountRefunded),
+      refundCount: count(refunds.id),
+    })
+    .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .where(refundScope(instructorId, range))
+    .groupBy(courses.id)
+    .all();
+
+  const courseRevenueById = new Map<
+    number,
+    {
+      courseId: number;
+      title: string;
+      purchaseCount: number;
+      salesGrossCents: number;
+      refundCount: number;
+      refundedCents: number;
+    }
+  >();
+
+  const ensureCourseRevenue = (row: { courseId: number; title: string }) => {
+    const existing = courseRevenueById.get(row.courseId);
+    if (existing) return existing;
+    const next = {
       courseId: row.courseId,
       title: row.title,
-      ...splitRevenue(Number(row.gross ?? 0)),
-      purchaseCount: row.purchaseCount,
+      purchaseCount: 0,
+      salesGrossCents: 0,
+      refundCount: 0,
+      refundedCents: 0,
+    };
+    courseRevenueById.set(row.courseId, next);
+    return next;
+  };
+
+  for (const row of courseSalesRows) {
+    const course = ensureCourseRevenue(row);
+    course.purchaseCount += row.purchaseCount;
+    course.salesGrossCents += Number(row.gross ?? 0);
+  }
+
+  for (const row of courseRefundRows) {
+    const course = ensureCourseRevenue(row);
+    course.refundCount += row.refundCount;
+    course.refundedCents += Number(row.refunded ?? 0);
+  }
+
+  const courseRevenue: CourseRevenue[] = [...courseRevenueById.values()]
+    .map((course) => ({
+      ...course,
+      ...splitPostRefundRevenue(
+        course.salesGrossCents,
+        course.refundedCents
+      ),
+      refundRate: formatRefundRate({
+        refundCount: course.refundCount,
+        purchaseCount: course.purchaseCount,
+      }),
     }))
     .sort((a, b) => b.grossCents - a.grossCents);
 
@@ -1009,6 +1266,7 @@ export async function loader({ request, url }: Route.LoaderArgs) {
     instructorId,
     selectedCourseId,
     summary,
+    refunds: refundSummary,
     series: getRevenueOverTime(instructorId, range),
     courses: courseRevenue,
     courseOptions,
@@ -1437,13 +1695,73 @@ function QuizPassRates({ quizzes }: { quizzes: QuizPassRate[] }) {
   );
 }
 
+/** Per-course sales and Refund reconciliation, shared by both tabs. */
+function PerCourseRevenueTable({
+  rows,
+}: {
+  rows: CourseRevenue[];
+}) {
+  if (rows.length === 0) {
+    return (
+      <p className="py-12 text-center text-sm text-muted-foreground">
+        No sales or approved Refunds in this period yet.
+      </p>
+    );
+  }
+
+  return (
+    <table className="w-full text-sm">
+      <thead>
+        <tr className="border-b text-left text-muted-foreground">
+          <th className="pb-2 font-medium">Course</th>
+          <th className="pb-2 text-right font-medium">New sales</th>
+          <th className="pb-2 text-right font-medium">Refunds</th>
+          <th className="pb-2 text-right font-medium">Refund rate</th>
+          <th className="pb-2 text-right font-medium">
+            Fee ({PLATFORM_FEE_PERCENT}%)
+          </th>
+          <th className="pb-2 text-right font-medium">Net</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((course) => (
+          <tr key={course.courseId} className="border-b">
+            <td className="py-3 font-medium">{course.title}</td>
+            <td className="py-3 text-right tabular-nums">
+              <div>{course.purchaseCount}</div>
+              <div className="text-xs text-muted-foreground">
+                {formatMoney(course.salesGrossCents)}
+              </div>
+            </td>
+            <td className="py-3 text-right tabular-nums">
+              <div>{course.refundCount}</div>
+              <div className="text-xs text-muted-foreground">
+                {formatMoney(course.refundedCents)}
+              </div>
+            </td>
+            <td className="py-3 text-right font-medium tabular-nums">
+              {course.refundRate}
+            </td>
+            <td className="py-3 text-right tabular-nums text-muted-foreground">
+              {formatMoney(course.feeCents)}
+            </td>
+            <td className="py-3 text-right font-medium tabular-nums">
+              {formatMoney(course.netCents)}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 /** Where a course's buyers are, and what parity pricing costs the seller. */
 function RevenueByCountry({ breakdown }: { breakdown: CourseCountryRevenue }) {
   if (breakdown.rows.length === 0) {
     return (
       <p className="py-12 text-center text-sm text-muted-foreground">
-        This course has no sales in this period, so there is nowhere to break
-        down yet.
+        This course has no sales or approved Refunds in this period, so there is
+        nowhere to break down yet.
       </p>
     );
   }
@@ -1465,8 +1783,9 @@ function RevenueByCountry({ breakdown }: { breakdown: CourseCountryRevenue }) {
           <tr className="border-b text-left text-muted-foreground">
             <th className="pb-2 font-medium">Country</th>
             <th className="pb-2 text-right font-medium">Sales</th>
+            <th className="pb-2 text-right font-medium">Refunds</th>
             <th className="pb-2 text-right font-medium">Average paid</th>
-            <th className="pb-2 text-right font-medium">Gross</th>
+            <th className="pb-2 text-right font-medium">Gross after Refunds</th>
             <th className="pb-2 text-right font-medium">Net</th>
             <th className="pb-2 text-right font-medium">Share</th>
           </tr>
@@ -1487,10 +1806,19 @@ function RevenueByCountry({ breakdown }: { breakdown: CourseCountryRevenue }) {
                 )}
               </td>
               <td className="py-3 text-right tabular-nums">
-                {row.purchaseCount}
+                <div>{row.purchaseCount}</div>
+                <div className="text-xs text-muted-foreground">
+                  {formatMoney(row.salesGrossCents)}
+                </div>
+              </td>
+              <td className="py-3 text-right tabular-nums">
+                <div>{row.refundCount}</div>
+                <div className="text-xs text-muted-foreground">
+                  {formatMoney(row.refundedCents)}
+                </div>
               </td>
               <td className="py-3 text-right tabular-nums text-muted-foreground">
-                {formatMoney(row.averagePaidCents)}
+                {row.purchaseCount === 0 ? "—" : formatMoney(row.averagePaidCents)}
               </td>
               <td className="py-3 text-right tabular-nums">
                 {formatMoney(row.grossCents)}
@@ -1525,6 +1853,7 @@ export default function InstructorAnalytics({
     instructorId,
     selectedCourseId,
     summary,
+    refunds,
     series,
     courses,
     courseOptions,
@@ -1561,6 +1890,8 @@ export default function InstructorAnalytics({
   const revenueRows = selectedCourse
     ? courses.filter((course) => course.courseId === selectedCourseId)
     : courses;
+  const hasRevenueActivity =
+    summary.purchaseCount > 0 || refunds.refundCount > 0;
 
   return (
     <div className="mx-auto max-w-5xl p-6 lg:p-8">
@@ -1651,7 +1982,7 @@ export default function InstructorAnalytics({
               <MoneyCard
                 label="Gross revenue"
                 amountCents={summary.grossCents}
-                hint={`What students paid, across ${summary.purchaseCount} ${
+                hint={`New sales minus approved Refunds, across ${summary.purchaseCount} ${
                   summary.purchaseCount === 1 ? "purchase" : "purchases"
                 }.`}
               />
@@ -1668,7 +1999,7 @@ export default function InstructorAnalytics({
               />
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
               <StatCard
                 label="Buyers"
                 value={audience.buyerCount}
@@ -1686,6 +2017,14 @@ export default function InstructorAnalytics({
                       )} of revenue each.`
                 }`}
                 emptyHint="Nobody has enrolled in this period."
+              />
+              <StatCard
+                label="Refunds"
+                value={formatMoney(refunds.refundedCents)}
+                hint={`${refunds.refundCount} approved ${
+                  refunds.refundCount === 1 ? "Refund" : "Refunds"
+                }. Refund Rate ${refunds.refundRate}.`}
+                emptyHint="No approved Refunds in this period."
               />
               <StatCard
                 label="Unanswered questions"
@@ -1732,9 +2071,9 @@ export default function InstructorAnalytics({
                     range always spans its whole window, so an instructor with
                     no sales would otherwise get a flat line along zero rather
                     than being told there is nothing there. */}
-                {summary.purchaseCount === 0 ? (
+                {!hasRevenueActivity ? (
                   <p className="py-12 text-center text-sm text-muted-foreground">
-                    No sales in this period yet.
+                    No sales or approved Refunds in this period yet.
                   </p>
                 ) : (
                   <RevenueChart series={series} />
@@ -1746,10 +2085,19 @@ export default function InstructorAnalytics({
               <CardContent className="p-6">
                 <h2 className="text-lg font-semibold">Top buyers</h2>
                 <p className="mb-4 text-sm text-muted-foreground">
-                  Your ten biggest spenders in this period — the people worth
-                  reaching out to.
+                  Your ten biggest spenders in this period, after approved
+                  Refunds are deducted — the people worth reaching out to.
                 </p>
                 <TopBuyers buyers={buyers} />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="p-6">
+                <h2 className="mb-4 text-lg font-semibold">
+                  Course breakdown
+                </h2>
+                <PerCourseRevenueTable rows={revenueRows} />
               </CardContent>
             </Card>
           </TabsContent>
@@ -1854,44 +2202,10 @@ export default function InstructorAnalytics({
 
             <Card>
               <CardContent className="p-6">
-                {revenueRows.length === 0 ? (
-                  <p className="py-12 text-center text-sm text-muted-foreground">
-                    No sales in this period yet.
-                  </p>
-                ) : (
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b text-left text-muted-foreground">
-                        <th className="pb-2 font-medium">Course</th>
-                        <th className="pb-2 text-right font-medium">Sales</th>
-                        <th className="pb-2 text-right font-medium">Gross</th>
-                        <th className="pb-2 text-right font-medium">
-                          Fee ({PLATFORM_FEE_PERCENT}%)
-                        </th>
-                        <th className="pb-2 text-right font-medium">Net</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {revenueRows.map((course) => (
-                        <tr key={course.courseId} className="border-b">
-                          <td className="py-3 font-medium">{course.title}</td>
-                          <td className="py-3 text-right tabular-nums">
-                            {course.purchaseCount}
-                          </td>
-                          <td className="py-3 text-right tabular-nums">
-                            {formatMoney(course.grossCents)}
-                          </td>
-                          <td className="py-3 text-right tabular-nums text-muted-foreground">
-                            {formatMoney(course.feeCents)}
-                          </td>
-                          <td className="py-3 text-right font-medium tabular-nums">
-                            {formatMoney(course.netCents)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
+                <h2 className="mb-4 text-lg font-semibold">
+                  Course breakdown
+                </h2>
+                <PerCourseRevenueTable rows={revenueRows} />
               </CardContent>
             </Card>
           </TabsContent>
