@@ -206,6 +206,23 @@ export default function Team({ loaderData }: Route.ComponentProps) {
         </p>
       </div>
 
+      <Card className="mb-8 border-primary/20 bg-primary/5">
+        <CardContent>
+          <p className="text-sm font-medium">Need a team Refund?</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Team Purchases are not eligible for self-service Refund Requests.
+            Email{" "}
+            <a
+              href="mailto:support@cadence.dev"
+              className="font-medium text-primary underline-offset-4 hover:underline"
+            >
+              support@cadence.dev
+            </a>{" "}
+            with your team details and the course seats you want reviewed.
+          </p>
+        </CardContent>
+      </Card>
+
       {/* Per-course stats */}
       {courseStats.length > 0 && (
         <div className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

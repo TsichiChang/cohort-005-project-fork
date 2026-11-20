@@ -3,24 +3,16 @@ import { z } from "zod";
 import type { Route } from "./+types/courses.$slug.refund";
 import { getCurrentUserId } from "~/lib/session";
 import { db } from "~/db";
-import {
-  courses,
-  coupons,
-  lessons,
-  modules,
-  purchases,
-  refunds,
-  users,
-  videoWatchEvents,
-  RefundStatus,
-} from "~/db/schema";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { courses, refunds, users, RefundStatus } from "~/db/schema";
+import { eq } from "drizzle-orm";
 import { parseFormData, parseParams } from "~/lib/validation";
-import { getDiscountForCountry } from "~/lib/ppp";
+import {
+  REFUND_WINDOW_DAYS,
+  getPersonalRefundEligibility,
+  type PersonalRefundEligibility,
+  type PersonalRefundIneligibilityReason,
+} from "~/lib/refund-eligibility.server";
 import { formatPrice } from "~/lib/utils";
-
-const REFUND_WINDOW_DAYS = 14;
-const MAX_WATCHED_HOURS = 2;
 
 const refundParamsSchema = z.object({
   slug: z.string().min(1),
@@ -38,51 +30,32 @@ function getCourseBySlug(slug: string) {
   return db.select().from(courses).where(eq(courses.slug, slug)).get();
 }
 
-function getLatestPurchase(userId: number, courseId: number) {
-  return db
-    .select()
-    .from(purchases)
-    .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
-    .orderBy(sql`${purchases.createdAt} desc`)
-    .get();
+function firstIneligibilityReason(
+  eligibility: PersonalRefundEligibility
+): PersonalRefundIneligibilityReason {
+  const [reason] = eligibility.reasons;
+  return reason ?? "missing_purchase";
 }
 
-function getLessonIdsForCourse(courseId: number): number[] {
-  const rows = db
-    .select({ id: lessons.id })
-    .from(lessons)
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .where(eq(modules.courseId, courseId))
-    .all();
-
-  return rows.map((row) => row.id);
+function ineligibilityMessage(reason: PersonalRefundIneligibilityReason) {
+  switch (reason) {
+    case "missing_purchase":
+      return "You have not bought this course.";
+    case "team_purchase":
+      return "Team Purchases are handled by support instead of self-service Refund Requests.";
+    case "prior_refund_request":
+      return "This Purchase already has a Refund Request.";
+    case "outside_refund_window":
+      return `The ${REFUND_WINDOW_DAYS}-day refund window has closed.`;
+    case "lesson_completion_limit_reached":
+      return "You have completed too much of this course to request a refund.";
+    case "watch_limit_reached":
+      return "You have watched too much of this course to request a refund.";
+  }
 }
 
-function getOpenRefund(purchaseId: number) {
-  return db
-    .select()
-    .from(refunds)
-    .where(
-      and(
-        eq(refunds.purchaseId, purchaseId),
-        eq(refunds.status, RefundStatus.Requested)
-      )
-    )
-    .get();
-}
-
-// The fourteen-day window is counted in whole days, not hours — someone who
-// buys at 23:00 should still get the whole of their fourteenth day.
-function calendarDay(when: Date): string {
-  const month = String(when.getMonth() + 1).padStart(2, "0");
-  const day = String(when.getDate()).padStart(2, "0");
-  return `${when.getFullYear()}-${month}-${day}`;
-}
-
-function lastDayOfWindow(purchasedAtIso: string): string {
-  const deadline = new Date(purchasedAtIso);
-  deadline.setDate(deadline.getDate() + REFUND_WINDOW_DAYS);
-  return calendarDay(deadline);
+function ineligibilityStatus(reason: PersonalRefundIneligibilityReason) {
+  return reason === "prior_refund_request" ? 409 : 403;
 }
 
 /**
@@ -135,79 +108,6 @@ export async function action({ params, request }: Route.ActionArgs) {
     throw data("User not found", { status: 404 });
   }
 
-  const purchase = getLatestPurchase(currentUserId, course.id);
-
-  if (!purchase) {
-    throw data("You have not bought this course.", { status: 403 });
-  }
-
-  if (getOpenRefund(purchase.id)) {
-    throw data("You already have a pending refund request for this purchase.", {
-      status: 409,
-    });
-  }
-
-  // A seat that came out of a team licence, and has been claimed, belongs to
-  // the team — the learner cannot hand it back on their own.
-  const claimedSeat = db
-    .select({ id: coupons.id })
-    .from(coupons)
-    .where(
-      and(eq(coupons.purchaseId, purchase.id), isNotNull(coupons.redeemedAt))
-    )
-    .get();
-
-  if (claimedSeat) {
-    throw data("A claimed team seat cannot be refunded.", { status: 403 });
-  }
-
-  const today = calendarDay(new Date());
-  const withinRefundWindow = today <= lastDayOfWindow(purchase.createdAt);
-
-  if (!withinRefundWindow) {
-    throw data(`The ${REFUND_WINDOW_DAYS}-day refund window has closed.`, {
-      status: 403,
-    });
-  }
-
-  const courseLessonIds = getLessonIdsForCourse(course.id);
-
-  let watchedSeconds = 0;
-  if (courseLessonIds.length > 0) {
-    const furthestPerLesson = db
-      .select({
-        furthest: sql<number>`max(${videoWatchEvents.positionSeconds})`,
-      })
-      .from(videoWatchEvents)
-      .where(
-        and(
-          eq(videoWatchEvents.userId, currentUserId),
-          inArray(videoWatchEvents.lessonId, courseLessonIds)
-        )
-      )
-      .groupBy(videoWatchEvents.lessonId)
-      .all();
-
-    watchedSeconds = furthestPerLesson.reduce(
-      (total, row) => total + row.furthest,
-      0
-    );
-  }
-
-  if (watchedSeconds >= MAX_WATCHED_HOURS * 60 * 60) {
-    throw data(
-      "You have watched too much of this course to request a refund.",
-      {
-        status: 403,
-      }
-    );
-  }
-
-  // A purchase made at a purchasing-power price is given back at that price,
-  // not at the list price of the course.
-  const pppDiscount = getDiscountForCountry(purchase.country);
-  const refundableAmount = pppDiscount > 0 ? purchase.amountPaid : course.price;
-
   const formData = await request.formData();
   const parsed = parseFormData(formData, refundActionSchema);
 
@@ -215,15 +115,34 @@ export async function action({ params, request }: Route.ActionArgs) {
     return data({ errors: parsed.errors }, { status: 400 });
   }
 
-  db
-    .insert(refunds)
-    .values({
-      purchaseId: purchase.id,
-      status: RefundStatus.Requested,
-      reason: parsed.data.reason,
-    })
-    .returning()
-    .get();
+  const refundableAmount = db.transaction(() => {
+    const eligibility = getPersonalRefundEligibility({
+      userId: currentUserId,
+      courseId: course.id,
+    });
+
+    if (!eligibility.eligible) {
+      const reason = firstIneligibilityReason(eligibility);
+      throw data(ineligibilityMessage(reason), {
+        status: ineligibilityStatus(reason),
+      });
+    }
+
+    if (eligibility.purchase === null || eligibility.refundableAmount === null) {
+      throw data("You have not bought this course.", { status: 403 });
+    }
+
+    db.insert(refunds)
+      .values({
+        purchaseId: eligibility.purchase.id,
+        status: RefundStatus.Requested,
+        reason: parsed.data.reason,
+      })
+      .returning()
+      .get();
+
+    return eligibility.refundableAmount;
+  });
 
   const email = buildRefundRequestEmail({
     learnerName: learner.name,
