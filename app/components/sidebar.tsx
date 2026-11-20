@@ -40,6 +40,7 @@ interface SidebarProps {
   currentUser: CurrentUser | null;
   recentCourses?: RecentCourse[];
   isTeamAdmin?: boolean;
+  pendingRefundCount?: number;
 }
 
 interface NavItem {
@@ -81,6 +82,12 @@ const navItems: NavItem[] = [
     roles: [UserRole.Instructor, UserRole.Admin],
   },
   {
+    label: "Refund Requests",
+    to: "/admin/refunds",
+    icon: <Shield className="size-4" />,
+    roles: [UserRole.Admin],
+  },
+  {
     label: "Manage Users",
     to: "/admin/users",
     icon: <Users className="size-4" />,
@@ -110,6 +117,7 @@ export function Sidebar({
   currentUser,
   recentCourses = [],
   isTeamAdmin = false,
+  pendingRefundCount = 0,
 }: SidebarProps) {
   const currentUserRole = currentUser?.role ?? null;
   const [isDark, setIsDark] = useState(false);
@@ -152,7 +160,12 @@ export function Sidebar({
               }
             >
               {item.icon}
-              {item.label}
+              <span className="flex-1">{item.label}</span>
+              {item.to === "/admin/refunds" && (
+                <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
+                  {pendingRefundCount}
+                </span>
+              )}
             </NavLink>
           ))}
         {isTeamAdmin && (
