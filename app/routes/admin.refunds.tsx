@@ -2,23 +2,20 @@ import { useState } from "react";
 import { Form, Link, data, isRouteErrorResponse } from "react-router";
 import { z } from "zod";
 import { alias } from "drizzle-orm/sqlite-core";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { Route } from "./+types/admin.refunds";
 import { db } from "~/db";
 import {
   courses,
   enrollments,
-  lessonProgress,
-  lessons,
-  modules,
   purchases,
   refunds,
   users,
-  videoWatchEvents,
-  LessonProgressStatus,
   RefundStatus,
 } from "~/db/schema";
 import { requireAdmin } from "~/lib/access.server";
+import { getLearningSnapshot } from "~/lib/refund-eligibility.server";
+import { getDiscountForCountry } from "~/lib/ppp";
 import { parseFormData } from "~/lib/validation";
 import { cn, daysSince, formatPrice } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
@@ -91,55 +88,6 @@ export function getPendingRefundRequestCount() {
   return result?.count ?? 0;
 }
 
-function getLessonIdsForCourse(courseId: number) {
-  return db
-    .select({ id: lessons.id })
-    .from(lessons)
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .where(eq(modules.courseId, courseId))
-    .all()
-    .map((row) => row.id);
-}
-
-function getCompletedLessonCount(userId: number, lessonIds: number[]) {
-  if (lessonIds.length === 0) return 0;
-
-  const result = db
-    .select({ count: sql<number>`count(distinct ${lessonProgress.lessonId})` })
-    .from(lessonProgress)
-    .where(
-      and(
-        eq(lessonProgress.userId, userId),
-        eq(lessonProgress.status, LessonProgressStatus.Completed),
-        inArray(lessonProgress.lessonId, lessonIds)
-      )
-    )
-    .get();
-
-  return result?.count ?? 0;
-}
-
-function getWatchedSeconds(userId: number, lessonIds: number[]) {
-  if (lessonIds.length === 0) return 0;
-
-  const furthestPerLesson = db
-    .select({ furthest: sql<number | null>`max(${videoWatchEvents.positionSeconds})` })
-    .from(videoWatchEvents)
-    .where(
-      and(
-        eq(videoWatchEvents.userId, userId),
-        inArray(videoWatchEvents.lessonId, lessonIds)
-      )
-    )
-    .groupBy(videoWatchEvents.lessonId)
-    .all();
-
-  return furthestPerLesson.reduce(
-    (total, row) => total + (row.furthest ?? 0),
-    0
-  );
-}
-
 function getRawRefundRows(statusFilter: StatusFilter) {
   const learner = alias(users, "learner");
   const resolver = alias(users, "resolver");
@@ -162,7 +110,6 @@ function getRawRefundRows(statusFilter: StatusFilter) {
         learnerEmail: learner.email,
         courseId: courses.id,
         courseTitle: courses.title,
-        coursePrice: courses.price,
         resolvedByName: resolver.name,
         resolvedByEmail: resolver.email,
       })
@@ -186,12 +133,13 @@ function getRawRefundRows(statusFilter: StatusFilter) {
 
 function getRefundRequests(statusFilter: StatusFilter) {
   return getRawRefundRows(statusFilter).map((row) => {
-    const lessonIds = getLessonIdsForCourse(row.courseId);
-    const completedLessons = getCompletedLessonCount(row.learnerId, lessonIds);
-    const watchedSeconds = getWatchedSeconds(row.learnerId, lessonIds);
-    const totalLessons = lessonIds.length;
-    const completionRatio =
-      totalLessons === 0 ? 0 : Math.round((completedLessons / totalLessons) * 100);
+    const learningSnapshot = getLearningSnapshot({
+      userId: row.learnerId,
+      courseId: row.courseId,
+    });
+    const completionRatio = Math.round(
+      learningSnapshot.completionRatio * 100
+    );
 
     return {
       id: row.id,
@@ -207,7 +155,7 @@ function getRefundRequests(statusFilter: StatusFilter) {
         amountPaid: row.amountPaid,
         country: row.purchaseCountry,
         pppCountry:
-          row.purchaseCountry && row.amountPaid < row.coursePrice
+          row.purchaseCountry && getDiscountForCountry(row.purchaseCountry) > 0
             ? row.purchaseCountry
             : null,
       },
@@ -222,10 +170,12 @@ function getRefundRequests(statusFilter: StatusFilter) {
       },
       snapshot: {
         daysSincePurchase: daysSince(row.purchaseCreatedAt),
-        completedLessons,
-        totalLessons,
+        completedLessons: learningSnapshot.completedLessonCount,
+        totalLessons: learningSnapshot.totalLessonCount,
         completionRatio,
-        hoursWatched: Math.round((watchedSeconds / 3600) * 100) / 100,
+        hoursWatched:
+          Math.round((learningSnapshot.totalWatchedSeconds / 3600) * 100) /
+          100,
       },
       resolvedBy:
         row.resolvedByName && row.resolvedByEmail

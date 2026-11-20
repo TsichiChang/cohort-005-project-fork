@@ -12,7 +12,7 @@ import {
   purchases,
   refunds,
 } from "~/db/schema";
-import { eq, and, or, sql, isNull, desc } from "drizzle-orm";
+import { eq, and, or, sql, isNull } from "drizzle-orm";
 import { getCurrentUserId } from "~/lib/session";
 import {
   Card,
@@ -50,25 +50,15 @@ function getUserEnrolledCourses(userId: number) {
     .all();
 }
 
-function hasPendingRefundRequestForLatestPurchase(
-  userId: number,
-  courseId: number
-) {
-  const latestPurchase = db
-    .select({ id: purchases.id })
-    .from(purchases)
-    .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
-    .orderBy(desc(purchases.createdAt), desc(purchases.id))
-    .get();
-
-  if (!latestPurchase) return false;
-
+function hasPendingRefundRequestForCourse(userId: number, courseId: number) {
   const pendingRefund = db
     .select({ id: refunds.id })
     .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
     .where(
       and(
-        eq(refunds.purchaseId, latestPurchase.id),
+        eq(purchases.userId, userId),
+        eq(purchases.courseId, courseId),
         eq(refunds.status, RefundStatus.Requested)
       )
     )
@@ -264,7 +254,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       totalLessons,
       nextLessonId: nextLesson?.id ?? null,
       isCompleted,
-      refundPending: hasPendingRefundRequestForLatestPurchase(
+      refundPending: hasPendingRefundRequestForCourse(
         currentUserId,
         enrollment.courseId
       ),

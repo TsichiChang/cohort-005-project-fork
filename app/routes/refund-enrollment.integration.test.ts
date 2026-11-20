@@ -239,6 +239,108 @@ describe("pending Refund Request Enrollment pause route integration", () => {
     expect(dashboardPayload.inProgressCourses[0]?.refundPending).toBe(true);
   });
 
+  it("keeps Enrollment access paused when a newer team Purchase exists after a pending Refund Request", async () => {
+    const { learner, course, lesson } = createCourseFixture();
+    const personalPurchase = h.createPurchase({
+      userId: learner.id,
+      courseId: course.id,
+      amountPaid: 10_000,
+      country: "US",
+      createdAt: daysAgo(2),
+    });
+    h.createEnrollment({
+      userId: learner.id,
+      courseId: course.id,
+      enrolledAt: personalPurchase.createdAt,
+    });
+    recordRequestedRefund(personalPurchase.id);
+
+    const teamPurchase = h.createPurchase({
+      userId: learner.id,
+      courseId: course.id,
+      amountPaid: 20_000,
+      country: "US",
+      createdAt: new Date().toISOString(),
+    });
+    h.createTeamWithCoupons({
+      adminUserId: learner.id,
+      courseId: course.id,
+      purchaseId: teamPurchase.id,
+      quantity: 2,
+    });
+
+    const courseRequest = await h.buildAuthenticatedRequest(learner, {
+      url: `http://localhost/courses/${course.slug}`,
+    });
+    const coursePayload = await courseLoader({
+      params: { slug: course.slug },
+      request: courseRequest,
+    } as Parameters<typeof courseLoader>[0]);
+    expect(coursePayload.enrolled).toBe(true);
+    expect(coursePayload.refundPending).toBe(true);
+    expect(coursePayload.canViewContent).toBe(false);
+
+    const lessonRequest = await h.buildAuthenticatedRequest(learner, {
+      url: `http://localhost/courses/${course.slug}/lessons/${lesson.id}`,
+    });
+    const lessonPayload = await lessonLoader({
+      params: { slug: course.slug, lessonId: String(lesson.id) },
+      request: lessonRequest,
+    } as Parameters<typeof lessonLoader>[0]);
+    expect(lessonPayload.enrolled).toBe(true);
+    expect(lessonPayload.refundPending).toBe(true);
+    expect(lessonPayload.canViewContent).toBe(false);
+    expect(lessonPayload.contentHtml).toBeNull();
+
+    const dashboardRequest = await h.buildAuthenticatedRequest(learner, {
+      url: "http://localhost/dashboard",
+    });
+    const dashboardPayload = await dashboardLoader({
+      params: {},
+      request: dashboardRequest,
+    } as Parameters<typeof dashboardLoader>[0]);
+    expect(dashboardPayload.inProgressCourses).toHaveLength(1);
+    expect(dashboardPayload.inProgressCourses[0]?.courseId).toBe(course.id);
+    expect(dashboardPayload.inProgressCourses[0]?.refundPending).toBe(true);
+  });
+
+  it("keeps learner access open when no pending Refund Request exists", async () => {
+    const { learner, course, lesson } = createCourseFixture();
+    const purchase = h.createPurchase({
+      userId: learner.id,
+      courseId: course.id,
+      amountPaid: 10_000,
+      country: "US",
+    });
+    h.createEnrollment({
+      userId: learner.id,
+      courseId: course.id,
+      enrolledAt: purchase.createdAt,
+    });
+
+    const courseRequest = await h.buildAuthenticatedRequest(learner, {
+      url: `http://localhost/courses/${course.slug}`,
+    });
+    const coursePayload = await courseLoader({
+      params: { slug: course.slug },
+      request: courseRequest,
+    } as Parameters<typeof courseLoader>[0]);
+    expect(coursePayload.enrolled).toBe(true);
+    expect(coursePayload.refundPending).toBe(false);
+    expect(coursePayload.canViewContent).toBe(true);
+
+    const lessonRequest = await h.buildAuthenticatedRequest(learner, {
+      url: `http://localhost/courses/${course.slug}/lessons/${lesson.id}`,
+    });
+    const lessonPayload = await lessonLoader({
+      params: { slug: course.slug, lessonId: String(lesson.id) },
+      request: lessonRequest,
+    } as Parameters<typeof lessonLoader>[0]);
+    expect(lessonPayload.refundPending).toBe(false);
+    expect(lessonPayload.canViewContent).toBe(true);
+    expect(lessonPayload.contentHtml).toContain("Lesson content");
+  });
+
   it("leaves Admins and owning Instructors unaffected by a learner's pending Refund Request", async () => {
     const { instructor, learner, course, lesson } = createCourseFixture();
     const admin = h.createUser({ role: UserRole.Admin });

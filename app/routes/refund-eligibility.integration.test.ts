@@ -223,6 +223,30 @@ describe("personal Refund Request eligibility route integration", () => {
     );
   });
 
+  it("counts duplicate lesson completion rows once when enforcing the completion threshold", async () => {
+    const fixture = createRefundFixture({ lessonCount: 3 });
+    h.createLessonProgress({
+      userId: fixture.learner.id,
+      lessonId: fixture.lessons[0].id,
+      status: LessonProgressStatus.Completed,
+    });
+    h.createLessonProgress({
+      userId: fixture.learner.id,
+      lessonId: fixture.lessons[0].id,
+      status: LessonProgressStatus.Completed,
+    });
+
+    const payload = await loadCourseForLearner(fixture.learner, fixture.course);
+    expect(payload.refundOffer?.amount).toBe(fixture.purchase.amountPaid);
+
+    const emailLog = vi.spyOn(console, "log").mockImplementation(() => {});
+    await expectRedirect(
+      submitRefundForLearner(fixture.learner, fixture.course),
+      "/settings"
+    );
+    emailLog.mockRestore();
+  });
+
   it("requires total watch time to stay strictly below two hours using furthest position per lesson", async () => {
     const below = createRefundFixture({ lessonCount: 1 });
     h.createVideoWatchEvent({

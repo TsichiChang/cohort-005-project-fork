@@ -51,6 +51,32 @@ export type PersonalRefundEligibility = {
   refundableAmount: number | null;
 };
 
+export type LearningSnapshot = {
+  completedLessonCount: number;
+  totalLessonCount: number;
+  completionRatio: number;
+  totalWatchedSeconds: number;
+};
+
+export function getLearningSnapshot(input: {
+  userId: number;
+  courseId: number;
+}): LearningSnapshot {
+  const lessonIds = getLessonIdsForCourse(input.courseId);
+  const completedLessonCount = getCompletedLessonCount(input.userId, lessonIds);
+  const totalLessonCount = lessonIds.length;
+  const completionRatio =
+    totalLessonCount === 0 ? 0 : completedLessonCount / totalLessonCount;
+  const totalWatchedSeconds = getSecondsWatched(input.userId, lessonIds);
+
+  return {
+    completedLessonCount,
+    totalLessonCount,
+    completionRatio,
+    totalWatchedSeconds,
+  };
+}
+
 export function getPersonalRefundEligibility(input: {
   userId: number;
   courseId: number;
@@ -58,12 +84,13 @@ export function getPersonalRefundEligibility(input: {
 }): PersonalRefundEligibility {
   const now = input.now ?? new Date();
   const purchase = getLatestPurchase(input.userId, input.courseId);
-  const lessonIds = getLessonIdsForCourse(input.courseId);
-  const completedLessonCount = getCompletedLessonCount(input.userId, lessonIds);
-  const totalLessonCount = lessonIds.length;
-  const completionRatio =
-    totalLessonCount === 0 ? 0 : completedLessonCount / totalLessonCount;
-  const totalWatchedSeconds = getSecondsWatched(input.userId, lessonIds);
+  const snapshot = getLearningSnapshot(input);
+  const {
+    completedLessonCount,
+    totalLessonCount,
+    completionRatio,
+    totalWatchedSeconds,
+  } = snapshot;
 
   if (!purchase) {
     const verdicts: PersonalRefundEligibilityVerdicts = {
@@ -183,7 +210,7 @@ function getCompletedLessonCount(userId: number, lessonIds: number[]) {
   if (lessonIds.length === 0) return 0;
 
   const result = db
-    .select({ count: sql<number>`count(*)` })
+    .select({ count: sql<number>`count(distinct ${lessonProgress.lessonId})` })
     .from(lessonProgress)
     .where(
       and(

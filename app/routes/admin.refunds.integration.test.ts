@@ -6,6 +6,7 @@ import {
   UserRole,
   comments,
   courseRatings,
+  courses,
   enrollments,
   lessonProgress,
   purchases,
@@ -259,6 +260,85 @@ describe("Admin Refund Requests route", () => {
     expect(allPayload.requests.map((request) => request.id).sort()).toEqual(
       [pendingRefund.id, approvedRefund.id, declinedRefund.id].sort()
     );
+  });
+
+  it("shows the PPP badge signal for discounted-country Purchases", async () => {
+    const { admin, refund } = createReviewFixture();
+
+    const request = await h.buildAuthenticatedRequest(admin, {
+      url: "http://localhost/admin/refunds",
+    });
+    const payload = await refundsLoader({
+      params: {},
+      request,
+    } as Parameters<typeof refundsLoader>[0]);
+
+    const row = payload.requests.find((request) => request.id === refund.id);
+    expect(row?.purchase.pppCountry).toBe("IN");
+  });
+
+  it("does not show the PPP badge signal for full-price tier-1 Purchases", async () => {
+    const { admin, purchase, refund } = createReviewFixture();
+    h.db
+      .update(purchases)
+      .set({ amountPaid: 20_000, country: "US" })
+      .where(eq(purchases.id, purchase.id))
+      .run();
+
+    const request = await h.buildAuthenticatedRequest(admin, {
+      url: "http://localhost/admin/refunds",
+    });
+    const payload = await refundsLoader({
+      params: {},
+      request,
+    } as Parameters<typeof refundsLoader>[0]);
+
+    const row = payload.requests.find((request) => request.id === refund.id);
+    expect(row?.purchase.pppCountry).toBeNull();
+  });
+
+  it("does not add the PPP badge signal to a full-price tier-1 Purchase after the Course price rises", async () => {
+    const { admin, course, purchase, refund } = createReviewFixture();
+    h.db
+      .update(purchases)
+      .set({ amountPaid: 20_000, country: "US" })
+      .where(eq(purchases.id, purchase.id))
+      .run();
+    h.db
+      .update(courses)
+      .set({ price: 30_000 })
+      .where(eq(courses.id, course.id))
+      .run();
+
+    const request = await h.buildAuthenticatedRequest(admin, {
+      url: "http://localhost/admin/refunds",
+    });
+    const payload = await refundsLoader({
+      params: {},
+      request,
+    } as Parameters<typeof refundsLoader>[0]);
+
+    const row = payload.requests.find((request) => request.id === refund.id);
+    expect(row?.purchase.pppCountry).toBeNull();
+  });
+
+  it("counts duplicate lesson completion rows once in the Admin learning snapshot", async () => {
+    const { admin, learner, firstLesson, refund } = createReviewFixture();
+    h.createLessonProgress({ userId: learner.id, lessonId: firstLesson.id });
+    h.createLessonProgress({ userId: learner.id, lessonId: firstLesson.id });
+
+    const request = await h.buildAuthenticatedRequest(admin, {
+      url: "http://localhost/admin/refunds",
+    });
+    const payload = await refundsLoader({
+      params: {},
+      request,
+    } as Parameters<typeof refundsLoader>[0]);
+
+    const row = payload.requests.find((request) => request.id === refund.id);
+    expect(row?.snapshot.completedLessons).toBe(1);
+    expect(row?.snapshot.totalLessons).toBe(2);
+    expect(row?.snapshot.completionRatio).toBe(50);
   });
 
   it("approves atomically, revokes the active Enrollment, preserves learning history, and logs email", async () => {

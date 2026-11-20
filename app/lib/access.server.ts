@@ -41,28 +41,15 @@ function isUserEnrolled(userId: number, courseId: number) {
   return !!findEnrollment(userId, courseId);
 }
 
-function findLatestPurchase(userId: number, courseId: number) {
-  return db
-    .select()
-    .from(purchases)
-    .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
-    .orderBy(desc(purchases.createdAt), desc(purchases.id))
-    .get();
-}
-
-function hasPendingRefundRequestForLatestPurchase(
-  userId: number,
-  courseId: number
-) {
-  const latestPurchase = findLatestPurchase(userId, courseId);
-  if (!latestPurchase) return false;
-
+function hasPendingRefundRequestForCourse(userId: number, courseId: number) {
   const pendingRefund = db
     .select({ id: refunds.id })
     .from(refunds)
+    .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
     .where(
       and(
-        eq(refunds.purchaseId, latestPurchase.id),
+        eq(purchases.userId, userId),
+        eq(purchases.courseId, courseId),
         eq(refunds.status, RefundStatus.Requested)
       )
     )
@@ -126,8 +113,8 @@ export type Access = {
   pppBlockedCountry: string | null;
   pppPurchaseCountry: string | null;
   /**
-   * Active Enrollment access is paused while its latest Purchase has an open
-   * Refund Request.
+   * Active Enrollment access is paused while any Purchase for the course has an
+   * open Refund Request.
    */
   refundPending: boolean;
   /**
@@ -168,7 +155,7 @@ export async function getAccess(
   const isStaff = isAdmin || isOwningInstructor;
   const enrolled = isUserEnrolled(userId, courseId);
   const refundPending = enrolled
-    ? hasPendingRefundRequestForLatestPurchase(userId, courseId)
+    ? hasPendingRefundRequestForCourse(userId, courseId)
     : false;
 
   // PPP only restricts students who bought at a discount — staff are exempt.
