@@ -19,6 +19,7 @@ import {
   action as purchaseAction,
   loader as purchaseLoader,
 } from "./courses.$slug.purchase";
+import { loader as courseLoader } from "./courses.$slug";
 import { loader as dashboardLoader } from "./dashboard";
 import { loader as lessonLoader } from "./courses.$slug.lessons.$lessonId";
 import { action as requestRefundAction } from "./courses.$slug.refund";
@@ -421,6 +422,15 @@ describe("Admin Refund Requests route", () => {
         )
         .get();
       expect(activeEnrollment).toBeDefined();
+
+      const courseRequest = await h.buildAuthenticatedRequest(learner, {
+        url: `http://localhost/courses/${course.slug}`,
+      });
+      const coursePayload = await courseLoader({
+        params: { slug: course.slug },
+        request: courseRequest,
+      } as Parameters<typeof courseLoader>[0]);
+      expect(coursePayload.enrolled).toBe(true);
 
       const lessonRequest = await h.buildAuthenticatedRequest(learner, {
         url: `http://localhost/courses/${course.slug}/lessons/${firstLesson.id}`,
