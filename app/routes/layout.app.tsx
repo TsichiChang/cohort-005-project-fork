@@ -2,6 +2,14 @@ import { Outlet } from "react-router";
 import type { Route } from "./+types/layout.app";
 import { Sidebar } from "~/components/sidebar";
 import { DevUI } from "~/components/dev-ui";
+import {
+  NotificationsPrototypeProvider,
+  useNotificationsPrototype,
+} from "~/components/notifications-prototype/context";
+import { VariantASidebarBell } from "~/components/notifications-prototype/variant-a-sidebar-popover";
+import { VariantBSidebarNavItem } from "~/components/notifications-prototype/variant-b-inbox-page";
+import { VariantCTopBar } from "~/components/notifications-prototype/variant-c-topbar-drawer";
+import { NotificationsPrototypeBar } from "~/components/notifications-prototype/prototype-bar";
 import { Toaster } from "sonner";
 import { getCurrentUserId, getDevCountry } from "~/lib/session";
 import { getCountryTierInfo, COUNTRIES } from "~/lib/ppp";
@@ -216,16 +224,16 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
-export default function AppLayout({ loaderData }: Route.ComponentProps) {
-  const {
-    users,
-    currentUser,
-    recentCourses,
-    devCountry,
-    countryTierInfo,
-    countries,
-    isTeamAdmin: userIsTeamAdmin,
-  } = loaderData;
+function AppLayoutShell({
+  users,
+  currentUser,
+  recentCourses,
+  devCountry,
+  countryTierInfo,
+  countries,
+  isTeamAdmin: userIsTeamAdmin,
+}: Route.ComponentProps["loaderData"]) {
+  const { variant } = useNotificationsPrototype();
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -233,10 +241,16 @@ export default function AppLayout({ loaderData }: Route.ComponentProps) {
         currentUser={currentUser}
         recentCourses={recentCourses}
         isTeamAdmin={userIsTeamAdmin}
+        headerAction={variant === "A" ? <VariantASidebarBell /> : undefined}
+        extraNavItem={variant === "B" ? <VariantBSidebarNavItem /> : undefined}
       />
-      <main className="flex-1 overflow-y-auto">
-        <Outlet />
-      </main>
+      <div className="flex flex-1 flex-col overflow-hidden">
+        {variant === "C" && <VariantCTopBar />}
+        <main className="flex-1 overflow-y-auto">
+          <Outlet />
+        </main>
+      </div>
+      <NotificationsPrototypeBar />
       <DevUI
         users={users}
         currentUser={currentUser}
@@ -246,5 +260,16 @@ export default function AppLayout({ loaderData }: Route.ComponentProps) {
       />
       <Toaster position="bottom-right" richColors closeButton />
     </div>
+  );
+}
+
+export default function AppLayout({ loaderData }: Route.ComponentProps) {
+  return (
+    <NotificationsPrototypeProvider
+      currentUser={loaderData.currentUser}
+      isTeamAdmin={loaderData.isTeamAdmin}
+    >
+      <AppLayoutShell {...loaderData} />
+    </NotificationsPrototypeProvider>
   );
 }

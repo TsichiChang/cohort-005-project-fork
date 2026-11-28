@@ -41,6 +41,10 @@ interface SidebarProps {
   currentUser: CurrentUser | null;
   recentCourses?: RecentCourse[];
   isTeamAdmin?: boolean;
+  /** PROTOTYPE (Wayfinder #12): optional action slot in the sidebar top header (Variant A). */
+  headerAction?: React.ReactNode;
+  /** PROTOTYPE (Wayfinder #12): optional extra nav item in the main nav (Variant B). */
+  extraNavItem?: React.ReactNode;
 }
 
 interface NavItem {
@@ -117,6 +121,8 @@ export function Sidebar({
   currentUser,
   recentCourses = [],
   isTeamAdmin = false,
+  headerAction,
+  extraNavItem,
 }: SidebarProps) {
   const currentUserRole = currentUser?.role ?? null;
   const [isDark, setIsDark] = useState(false);
@@ -136,13 +142,15 @@ export function Sidebar({
 
   return (
     <aside className="flex h-screen w-56 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
-      <div className="flex h-14 items-center border-b border-sidebar-border px-4">
+      <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
         <NavLink to="/" className="text-lg font-bold tracking-tight">
           Cadence
         </NavLink>
+        {headerAction}
       </div>
 
       <nav className="flex-1 space-y-1 p-3">
+        {extraNavItem}
         {navItems
           .filter((item) => isVisible(item, currentUserRole))
           .map((item) => (
